@@ -2,6 +2,7 @@ import express from "express";
 import multer from "multer";
 import { SaxesParser } from "saxes";
 import { registerPixivRoutes } from "./pixiv.js";
+import { createLibraryStore, registerLibraryRoutes } from "./library.js";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -159,15 +160,19 @@ app.get("/api/import/progress/:id", (req, res) => {
   res.json(visibleProgress);
 });
 registerPixivRoutes(app, MEDIA_DIR, setImportProgress);
+const libraryStore = createLibraryStore({ dataDirectory: DATA_DIR });
+registerLibraryRoutes(app, libraryStore);
 app.use("/assets", express.static(path.join(PUBLIC_DIR, "assets")));
 app.use(express.static(PUBLIC_DIR));
 
 app.get("/api/status", async (_req, res) => {
   const settings = await readSettings();
   const ffmpeg = await isFfmpegAvailable();
+  const installedLocalVision = localVisionInstalled();
   res.json({
     configured: Boolean(settings.apiKey),
-    visionConfigured: settings.visionProvider === "local" ? localVisionInstalled() : Boolean(settings.apiKey),
+    visionConfigured: settings.visionProvider === "local" ? installedLocalVision : Boolean(settings.apiKey),
+    localVisionInstalled: installedLocalVision,
     ffmpeg,
     platform: process.platform,
   });
@@ -618,7 +623,7 @@ async function fetchChapterInfo(chapterId) {
   };
 }
 
-async function downloadChapterImage(info, index, createdFiles, label = "") {
+async function downloadChapterImage(info, index, createdFiles, label = "", series = "") {
   let remoteName = info.filenames[index];
   async function fetchPage(kind, name, timeout) {
     const response = await fetchWithSystemProxy(
@@ -669,16 +674,18 @@ async function downloadChapterImage(info, index, createdFiles, label = "") {
     narration: "",
     duration: 5,
     audioUrl: "",
+    ...(series ? { series: String(series).slice(0, 120) } : {}),
+    ...(label ? { chapter: String(label).slice(0, 120) } : {}),
   };
 }
 
-async function downloadChapterPages(info, createdFiles, { label = "", onPage } = {}) {
+async function downloadChapterPages(info, createdFiles, { label = "", series = "", onPage } = {}) {
   const pages = [];
   for (let index = 0; index < info.filenames.length; index += 4) {
     const batch = info.filenames.slice(index, index + 4);
     const downloads = await Promise.allSettled(
       batch.map((_, offset) =>
-        downloadChapterImage(info, index + offset, createdFiles, label),
+        downloadChapterImage(info, index + offset, createdFiles, label, series),
       ),
     );
     const failed = downloads.find((result) => result.status === "rejected");
@@ -697,6 +704,7 @@ app.post("/api/import/chapter", async (req, res, next) => {
     const info = await fetchChapterInfo(String(req.body?.chapterId || ""));
     setImportProgress(progressId, { progress: 0, current: 0, total: info.filenames.length, message: `准备下载 ${info.filenames.length} 页…`, done: false });
     const pages = await downloadChapterPages(info, createdFiles, {
+      series: String(req.body?.seriesTitle || "").slice(0, 120),
       onPage: (done, total) =>
         setImportProgress(progressId, {
           progress: Math.round((done / total) * 95),
@@ -736,7 +744,11 @@ app.post("/api/import/chapters", async (req, res, next) => {
         throw importError(400, "一次最多导入 10 个章节。");
       const label =
         String(item?.title || "").trim().slice(0, 40) || `第 ${items.length + 1} 章`;
-      items.push({ id, label });
+      items.push({
+        id,
+        label,
+        seriesTitle: String(item?.seriesTitle || req.body?.seriesTitle || "").trim().slice(0, 120),
+      });
     }
     if (!items.length) throw importError(400, "请选择要导入的章节。");
     setImportProgress(progressId, {
@@ -749,7 +761,7 @@ app.post("/api/import/chapters", async (req, res, next) => {
     const infos = [];
     for (const [index, item] of items.entries()) {
       const info = await fetchChapterInfo(item.id);
-      infos.push({ ...info, label: item.label });
+      infos.push({ ...info, label: item.label, seriesTitle: item.seriesTitle });
       setImportProgress(progressId, {
         progress: Math.round(((index + 1) / items.length) * 5),
         message: `已读取 ${index + 1} / ${items.length} 个章节…`,
@@ -763,6 +775,7 @@ app.post("/api/import/chapters", async (req, res, next) => {
     for (const [chapterIndex, info] of infos.entries()) {
       const chapterPages = await downloadChapterPages(info, createdFiles, {
         label: info.label,
+        series: info.seriesTitle,
         onPage: (done, total) => {
           const overall = pages.length + done;
           setImportProgress(progressId, {
@@ -1507,6 +1520,8 @@ function sanitizePage(page) {
     narration: String(page.narration || "").slice(0, 12000),
     duration: Math.max(2, Math.min(600, Number(page.duration) || 5)),
     audioUrl: String(page.audioUrl || ""),
+    series: String(page.series || "").slice(0, 120),
+    chapter: String(page.chapter || "").slice(0, 120),
   };
 }
 
@@ -1525,7 +1540,7 @@ function safeJobSettings(input = {}) {
   };
 }
 
-async function runJob(job) {
+async function runJob(job, translationSettings) {
   if (job.status !== "queued") return;
   updateJob(job, {
     status: "running",
@@ -1534,7 +1549,7 @@ async function runJob(job) {
     message: "正在准备…",
   });
   try {
-    const settings = await readSettings();
+    const settings = translationSettings ?? (await readSettings());
     if (job.type === "translate" || job.type === "pipeline")
       await translatePages(job, settings);
     if (job.cancelled) throw new Error("任务已取消。");
@@ -1551,16 +1566,35 @@ async function runJob(job) {
       });
       return;
     }
+    // 翻译完成的章节自动归入漫画柜，按作品分组以便续译与回看。
+    // 归档先于完成状态写入，保证前端收到 completed 时已带有 shelf 信息。
+    let shelf = null;
+    if (job.type === "translate" || job.type === "pipeline") {
+      try {
+        shelf = await libraryStore.archivePages({
+          title: job.settings.title,
+          pages: job.pages,
+          source: job.type,
+        });
+      } catch (error) {
+        console.error("归入漫画柜失败：", error.message);
+      }
+    }
     updateJob(job, {
       status: "completed",
       stage: "completed",
       progress: 100,
       pages: job.pages,
+      shelf: shelf || job.shelf || null,
       message: job.result
         ? "视频已导出，可以下载。"
         : job.failedPages?.length
           ? `翻译完成 ${job.pages.length - job.failedPages.length} / ${job.pages.length} 页，${job.failedPages.length} 页失败。`
-          : "处理完成。",
+          : shelf
+            ? shelf.count > 1
+              ? `已把 ${shelf.count} 个章节归入漫画柜。`
+              : `已归入《${shelf.seriesTitle}》${shelf.chapterLabel}。`
+            : "处理完成。",
     });
   } catch (error) {
     if (job.cancelled)
@@ -1589,6 +1623,22 @@ app.post("/api/jobs", async (req, res, next) => {
     const maximumPages = type === "translate" ? 300 : 80;
     if (pages.length < 1 || pages.length > maximumPages)
       return res.status(400).json({ error: `一次处理需要 1 到 ${maximumPages} 页漫画。` });
+    const requestedVisionProvider = type === "translate" ? req.body?.settings?.visionProvider : undefined;
+    const visionProvider = typeof requestedVisionProvider === "string"
+      ? requestedVisionProvider.trim()
+      : requestedVisionProvider;
+    let translationSettings;
+    if (visionProvider != null && visionProvider !== "") {
+      if (visionProvider !== "local" && visionProvider !== "cloud")
+        return res.status(400).json({ error: "请选择有效的翻译模型。" });
+      if (visionProvider === "local" && !localVisionInstalled())
+        return res.status(400).json({ error: "本机视觉模型文件不完整，请检查 .runtime/vision。" });
+      translationSettings = { ...(await readSettings()), visionProvider };
+      if (visionProvider === "cloud" && !translationSettings.apiKey)
+        return res.status(400).json({ error: "请先在设置中填写自定义视觉 API 的 API Key。" });
+      if (visionProvider === "cloud" && !String(translationSettings.visionModel || "").trim())
+        return res.status(400).json({ error: "请先在设置中填写自定义视觉模型名称。" });
+    }
     const running = [...jobs.values()].filter(
       (job) => job.status === "running" || job.status === "queued",
     );
@@ -1604,14 +1654,14 @@ app.post("/api/jobs", async (req, res, next) => {
       progress: 0,
       message: "已加入处理队列。",
       pages: pages.map(sanitizePage),
-      settings: safeJobSettings(req.body.settings),
+      settings: safeJobSettings(req.body.settings ?? {}),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       abortController: new AbortController(),
     };
     jobs.set(job.id, job);
     res.status(202).json({ id: job.id });
-    void runJob(job);
+    void runJob(job, translationSettings);
   } catch (error) {
     next(error);
   }
@@ -1627,6 +1677,7 @@ function publicJob(job) {
     message: job.message,
     pages: job.pages,
     result: job.result || null,
+    shelf: job.shelf || null,
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
   };

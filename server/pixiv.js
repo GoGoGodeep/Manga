@@ -145,6 +145,7 @@ export function registerPixivRoutes(app, mediaDirectory, setImportProgress = () 
       const id = String(req.body?.id || "");
       if (!/^\d{1,20}$/.test(id)) return res.status(400).json({ error: "Pixiv 作品编号无效。" });
       const cookie = cookieHeader(req.body?.cookie);
+      const workTitle = String(req.body?.title || "").trim().slice(0, 120);
       setImportProgress(progressId, { progress: 0, message: "正在读取 Pixiv 页面…", done: false });
       const pages = await fetchPixivJson(`/ajax/illust/${id}/pages`, cookie, abortController.signal);
       if (!Array.isArray(pages) || !pages.length || pages.length > 80) throw new Error("作品无可用页面或超过 80 页。");
@@ -172,7 +173,17 @@ export function registerPixivRoutes(app, mediaDirectory, setImportProgress = () 
         }
         if (!importedFilename)
           throw new Error(lastError?.message || `第 ${index + 1} 页原图与预览图均下载失败。`);
-        imported.push({ id: randomUUID(), url: `/api/media/${importedFilename}`, name: `第 ${index + 1} 页`, original: "", translation: "", narration: "", duration: 5, audioUrl: "" });
+        imported.push({
+          id: randomUUID(),
+          url: `/api/media/${importedFilename}`,
+          name: workTitle ? `${workTitle} · 第 ${index + 1} 页` : `第 ${index + 1} 页`,
+          original: "",
+          translation: "",
+          narration: "",
+          duration: 5,
+          audioUrl: "",
+          ...(workTitle ? { chapter: workTitle } : {}),
+        });
         setImportProgress(progressId, {
           progress: Math.round((imported.length / pages.length) * 95),
           current: imported.length,

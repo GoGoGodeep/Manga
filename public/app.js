@@ -29,6 +29,8 @@ const ICONS = {
     '<path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-2-5.8L4 11l6-2.2L12 3Zm7 11 1 3 3 1-3 1-1 3-1-3-3-1 3-1 1-3Z"/>',
   languages:
     '<path d="m5 8 6 6m-7 0 6-6 2-3M2 5h13M7 2h1m13 19-5-10-5 10m2-4h6"/>',
+  books:
+    '<path d="M4 4.5A1.5 1.5 0 0 1 5.5 3H9v18H5.5A1.5 1.5 0 0 1 4 19.5v-15Z"/><path d="M9 3h4.5A1.5 1.5 0 0 1 15 4.5v15A1.5 1.5 0 0 1 13.5 21H9"/><path d="m17 5 3.4 14.2-2.3.6L14.7 5.6"/>',
   mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3m-4 0h8"/>',
   audio: '<path d="M12 3v18m-4-4V7m8 10V7M4 14v-4m16 4v-4"/>',
   film: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18m10-18v18M3 8h4m-4 5h4m10-5h4m-4 5h4"/>',
@@ -114,6 +116,7 @@ const initialProject = {
   voice: "edge-xiaoyi",
   speed: 1,
   tone: "story",
+  translationModel: "",
   language: "zh-CN",
   subtitles: true,
   motion: true,
@@ -136,6 +139,7 @@ if (!project.pages.some((page) => page.id === project.selected))
   project.selected = project.pages[0]?.id || "";
 if (!["original", "translation", "narration"].includes(project.activeScript))
   project.activeScript = "narration";
+if (!["local", "cloud"].includes(project.translationModel)) project.translationModel = "";
 let apiStatus = { configured: false, ffmpeg: false };
 let apiSettings = {
   baseUrl: "https://api.openai.com/v1",
@@ -148,6 +152,7 @@ let currentSearchQuery = "";
 let dailyWarnings = [];
 let dailyLoadedDate = "";
 let dailyRequest = 0;
+let currentChapterManga = null;
 let activeJobs = readStored(JOBS_KEY, []);
 if (!Array.isArray(activeJobs)) activeJobs = [];
 let jobPolls = new Set();
@@ -319,6 +324,7 @@ function switchView(view) {
   if (view === "jobs") renderJobs();
   if (view === "search" && dailyLoadedDate !== shanghaiDate()) loadDailyManga();
   if (view === "translation") renderTranslationView();
+  if (view === "library") void loadLibrary();
 }
 function shanghaiDate() {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
@@ -880,6 +886,12 @@ function renderTranslationView() {
     ? `第 ${project.pages.findIndex((item) => item.id === page.id) + 1} / ${project.pages.length} 页`
     : "";
   if (!page) {
+    translationOverlayToken += 1;
+    const image = $("#translation-image");
+    image.onload = null;
+    image.removeAttribute("src");
+    delete image.dataset.url;
+    $("#comic-translation-layer").replaceChildren();
     $("#translation-block-list").replaceChildren();
     $("#translation-block-count").textContent = "0 段文字";
     return;
@@ -923,6 +935,385 @@ async function deleteTranslationPage(pageId) {
   refreshProjectUI();
   persistProject();
   toast("已删除该漫画页。");
+}
+/* ── 漫画柜：按作品归档已翻译的章节 ─────────────────────── */
+let libraryData = { series: [] };
+let libraryLoaded = false;
+let libraryLoading = false;
+let libraryQuery = "";
+let libraryOpenSeries = "";
+let readerChapter = null;
+let readerIndex = 0;
+let readerToken = 0;
+
+function updateLibraryBadge() {
+  const badge = $("#library-count");
+  if (!badge) return;
+  const count = libraryData.series.length;
+  badge.textContent = String(count);
+  badge.hidden = count === 0;
+}
+function shelfCoverMarkup(url, title = "") {
+  const source = safeUrl(url);
+  return source
+    ? `<img src="${escapeHTML(source)}" alt="${escapeHTML(title)}封面" loading="lazy">`
+    : `<span class="shelf-cover-empty">${icon("image")}</span>`;
+}
+function shelfDate(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return `${date.getMonth() + 1} 月 ${date.getDate()} 日`;
+}
+async function loadLibrary(force = false) {
+  if (libraryLoading) return;
+  if (libraryLoaded && !force) {
+    renderLibrary();
+    return;
+  }
+  libraryLoading = true;
+  try {
+    const data = await api("/api/library");
+    libraryData = { series: Array.isArray(data.series) ? data.series : [] };
+    libraryLoaded = true;
+    updateLibraryBadge();
+    renderLibrary();
+  } catch (error) {
+    showError(error);
+  } finally {
+    libraryLoading = false;
+  }
+}
+async function refreshLibraryQuietly() {
+  try {
+    const data = await api("/api/library");
+    libraryData = { series: Array.isArray(data.series) ? data.series : [] };
+    libraryLoaded = true;
+    updateLibraryBadge();
+    if (!$("#view-library").hidden) renderLibrary();
+  } catch {
+    /* 归档成功与否不阻塞翻译流程。 */
+  }
+}
+function filteredLibrarySeries() {
+  const query = libraryQuery.trim().toLowerCase();
+  if (!query) return libraryData.series;
+  return libraryData.series.filter(
+    (series) =>
+      String(series.title || "").toLowerCase().includes(query) ||
+      series.chapters.some(
+        (chapter) =>
+          String(chapter.label || "").toLowerCase().includes(query) ||
+          String(chapter.title || "").toLowerCase().includes(query),
+      ),
+  );
+}
+function renderLibrary() {
+  const grid = $("#library-grid");
+  if (!grid) return;
+  const visible = filteredLibrarySeries();
+  const series = libraryOpenSeries
+    ? libraryData.series.find((item) => item.id === libraryOpenSeries)
+    : null;
+  $("#library-detail").hidden = !series;
+  grid.hidden = Boolean(series);
+  $("#library-empty").hidden = Boolean(series) || visible.length > 0;
+  $("#library-summary").hidden = Boolean(series);
+  if (series) {
+    renderLibraryDetail(series);
+    return;
+  }
+  const chapterCount = libraryData.series.reduce((sum, item) => sum + item.chapterCount, 0);
+  const pageCount = libraryData.series.reduce((sum, item) => sum + item.pageCount, 0);
+  $("#library-summary").innerHTML = libraryData.series.length
+    ? `<span>${libraryData.series.length} 部作品</span><b>·</b><span>${chapterCount} 个章节</span><b>·</b><span>${pageCount} 页已归档</span>${libraryQuery ? `<b>·</b><span>筛选出 ${visible.length} 部</span>` : ""}`
+    : "";
+  grid.innerHTML = visible
+    .map((item) => {
+      const latest = item.chapters[item.chapters.length - 1];
+      const progress = item.pageCount
+        ? Math.round((item.translatedCount / item.pageCount) * 100)
+        : 0;
+      return `<button class="shelf-card" type="button" data-library-series="${escapeHTML(item.id)}" aria-label="打开《${escapeHTML(item.title)}》">
+        <span class="shelf-cover">${shelfCoverMarkup(item.cover, item.title)}<span class="shelf-cover-count">${item.chapterCount} 章</span></span>
+        <span class="shelf-card-body">
+          <strong title="${escapeHTML(item.title)}">${escapeHTML(item.title)}</strong>
+          <small>${latest ? `最新 ${escapeHTML(latest.label)}` : "尚无章节"} · ${item.pageCount} 页</small>
+          <span class="shelf-progress" aria-label="译文完成度 ${progress}%"><i style="width:${progress}%"></i></span>
+        </span>
+      </button>`;
+    })
+    .join("");
+  if (libraryData.series.length && !visible.length)
+    grid.innerHTML = `<p class="library-no-match">没有匹配「${escapeHTML(libraryQuery)}」的作品或章节。</p>`;
+}
+function renderLibraryDetail(series) {
+  const chapters = Array.isArray(series.chapters) ? series.chapters : [];
+  $("#library-detail-title").textContent = series.title;
+  $("#library-detail-meta").textContent = `${chapters.length} 个章节 · ${series.pageCount} 页 · 已译 ${series.translatedCount} 页 · 最近更新 ${shelfDate(series.updatedAt)}`;
+  $("#library-detail-cover").innerHTML = shelfCoverMarkup(series.cover || chapters[0]?.cover, series.title);
+  $("#library-chapters").innerHTML = chapters.length
+    ? chapters
+        .map((chapter) => {
+          const complete = chapter.pageCount > 0 && chapter.translatedCount >= chapter.pageCount;
+          const state = complete
+            ? `<span class="shelf-state complete">${icon("checkcircle")}已译完</span>`
+            : chapter.translatedCount
+              ? `<span class="shelf-state partial">已译 ${chapter.translatedCount} / ${chapter.pageCount} 页</span>`
+              : `<span class="shelf-state">未翻译</span>`;
+          return `<article class="shelf-chapter">
+            <button class="shelf-chapter-main" type="button" data-read-chapter="${escapeHTML(chapter.id)}" data-series="${escapeHTML(series.id)}" aria-label="阅读 ${escapeHTML(chapter.label)}">
+              <span class="shelf-chapter-cover">${shelfCoverMarkup(chapter.cover, chapter.label)}</span>
+              <span class="shelf-chapter-text">
+                <strong>${escapeHTML(chapter.label)}</strong>
+                <small>${chapter.pageCount} 页 · ${state} · ${shelfDate(chapter.updatedAt)}</small>
+              </span>
+            </button>
+            <div class="shelf-chapter-actions">
+              <button class="icon-button small" type="button" data-load-chapter="${escapeHTML(chapter.id)}" data-series="${escapeHTML(series.id)}" title="载入工作台续译" aria-label="载入工作台续译">${icon("arrow-up-right")}</button>
+              <button class="icon-button small" type="button" data-delete-chapter="${escapeHTML(chapter.id)}" data-series="${escapeHTML(series.id)}" title="从漫画柜删除这一章" aria-label="从漫画柜删除这一章">${icon("trash")}</button>
+            </div>
+          </article>`;
+        })
+        .join("")
+    : '<p class="library-no-match">这部作品还没有章节。</p>';
+}
+function openLibrarySeries(seriesId) {
+  libraryOpenSeries = seriesId;
+  renderLibrary();
+}
+function closeLibraryDetail() {
+  libraryOpenSeries = "";
+  renderLibrary();
+}
+async function openReader(seriesId, chapterId) {
+  try {
+    const chapter = await api(
+      `/api/library/${encodeURIComponent(seriesId)}/chapters/${encodeURIComponent(chapterId)}`,
+    );
+    const pages = Array.isArray(chapter.pages) ? chapter.pages : [];
+    if (!pages.length) return showError("这一章没有可阅读的页面。");
+    readerChapter = chapter;
+    readerIndex = 0;
+    $("#reader-series").textContent = chapter.seriesTitle || "";
+    $("#reader-title").textContent = chapter.label || chapter.title || "章节";
+    openDialog($("#library-reader-dialog"));
+    renderReaderPage();
+  } catch (error) {
+    showError(error);
+  }
+}
+function renderReaderPage() {
+  const chapter = readerChapter;
+  if (!chapter) return;
+  const pages = Array.isArray(chapter.pages) ? chapter.pages : [];
+  readerIndex = Math.max(0, Math.min(readerIndex, pages.length - 1));
+  const page = pages[readerIndex];
+  const image = $("#reader-image");
+  const layer = $("#reader-layer");
+  $("#reader-progress").textContent = pages.length
+    ? `${readerIndex + 1} / ${pages.length}`
+    : "0 / 0";
+  $("#reader-prev").disabled = readerIndex <= 0;
+  $("#reader-next").disabled = readerIndex >= pages.length - 1;
+  layer.innerHTML = "";
+  readerToken += 1;
+  if (!page) {
+    image.removeAttribute("src");
+    return;
+  }
+  image.dataset.pageId = page.id || "";
+  image.alt = page.name || "漫画页面";
+  image.onload = () => {
+    if (image.dataset.pageId === (page.id || "")) void renderReaderOverlay(page);
+  };
+  image.src = safeUrl(page.url);
+  if (image.complete && image.naturalWidth) void renderReaderOverlay(page);
+}
+function readerStep(offset) {
+  if (!readerChapter) return;
+  const total = readerChapter.pages?.length || 0;
+  const next = readerIndex + offset;
+  if (next < 0 || next >= total) return;
+  readerIndex = next;
+  renderReaderPage();
+}
+async function renderReaderOverlay(page) {
+  const canvas = $("#reader-canvas");
+  const layer = $("#reader-layer");
+  const image = $("#reader-image");
+  if (!canvas || !layer || !image?.naturalWidth) return;
+  const token = (readerToken += 1);
+  const layout = await translationLayout(page, image);
+  if (token !== readerToken) return;
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!width || !height) return;
+  layer.innerHTML = layout.length
+    ? layout
+        .map((block) => {
+          const boxWidth = (block.width / 1000) * width;
+          const boxHeight = (block.height / 1000) * height;
+          const fitted = fitTranslationText(block.translation, boxWidth, boxHeight, 32);
+          return `<div class="translated-block" style="left:${block.x / 10}%;top:${block.y / 10}%;width:${block.width / 10}%;height:${block.height / 10}%;font-size:${fitted.fontSize.toFixed(2)}px" aria-label="译文：${escapeHTML(block.translation)}"><span>${escapeHTML(fitted.lines.join("\n"))}</span></div>`;
+        })
+        .join("")
+    : `<p class="reader-no-translation">${escapeHTML(page.translation || "这一页还没有译文。")}</p>`;
+}
+function closeReader() {
+  readerToken += 1;
+  readerChapter = null;
+  readerIndex = 0;
+  closeDialog($("#library-reader-dialog"));
+}
+async function loadChapterIntoProject(seriesId, chapterId) {
+  try {
+    const chapter = await api(
+      `/api/library/${encodeURIComponent(seriesId)}/chapters/${encodeURIComponent(chapterId)}`,
+    );
+    const pages = Array.isArray(chapter.pages) ? chapter.pages : [];
+    if (!pages.length) return showError("这一章没有可载入的页面。");
+    // 阅读器是模态弹窗，需先关闭再弹出确认框，避免模态层叠加。
+    if ($("#library-reader-dialog").open) closeReader();
+    const confirmed = await askConfirm({
+      title: "载入这一章？",
+      message: `工作台当前的 ${project.pages.length} 页分镜会被替换为《${chapter.seriesTitle}》${chapter.label} 的 ${pages.length} 页。漫画柜中的归档不会受影响。`,
+      okText: "载入工作台",
+      danger: false,
+    });
+    if (!confirmed) return;
+    stopPlayback();
+    // 带上作品/章节元数据：再次「存入漫画柜」时会回到同一部作品，而不是按旧标题新建。
+    project.pages = pages.map((page) => ({
+      ...page,
+      series: page.series || chapter.seriesTitle || "",
+      chapter: page.chapter || chapter.label || "",
+    }));
+    project.title =
+      chapter.title || `${chapter.seriesTitle || ""} ${chapter.label || ""}`.trim() || "漫画章节";
+    project.selected = project.pages[0]?.id || "";
+    project.isSample = false;
+    persistProject();
+    refreshProjectUI();
+    closeReader();
+    switchView("translation");
+    toast(`已载入《${chapter.seriesTitle}》${chapter.label}，共 ${pages.length} 页。`);
+  } catch (error) {
+    showError(error);
+  }
+}
+async function archiveCurrentProject() {
+  if (!project.pages.length) return showError("先导入并翻译漫画，再存入漫画柜。");
+  const hasTranslation = project.pages.some(
+    (page) => page.translation?.trim() || translationBlocks(page).some((block) => block.translation?.trim()),
+  );
+  if (!hasTranslation) return showError("这一章还没有译文，翻译完成后再存入漫画柜。");
+  const button = $("#archive-comic");
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    const { projectId, title, pages } = project;
+    const snapshots = new Map(pages.map((page) => [page, JSON.stringify(page)]));
+    const result = await api("/api/library/archive", {
+      method: "POST",
+      body: JSON.stringify({ title, pages }),
+    });
+    if (project.projectId === projectId && project.title === title) {
+      const archivedIds = new Set(result.archivedPageIds);
+      const remaining = project.pages.filter(
+        (page) => !archivedIds.has(page.id) || snapshots.get(page) !== JSON.stringify(page),
+      );
+      if (remaining.length < project.pages.length) {
+        stopPlayback();
+        project.pages = remaining;
+        project.selected = currentPage()?.id || "";
+        if (!remaining.length) {
+          project.projectId = crypto.randomUUID();
+          project.isSample = false;
+        }
+        refreshProjectUI();
+        persistProject();
+      }
+    }
+    toast(
+      result.count > 1
+        ? `已把 ${result.count} 个章节归入漫画柜。`
+        : `已归入《${result.seriesTitle}》· ${result.chapterLabel}。`,
+    );
+    await loadLibrary(true);
+  } catch (error) {
+    showError(error);
+  } finally {
+    button.disabled = false;
+  }
+}
+async function deleteShelfChapter(seriesId, chapterId) {
+  const series = libraryData.series.find((item) => item.id === seriesId);
+  const chapter = series?.chapters.find((item) => item.id === chapterId);
+  const confirmed = await askConfirm({
+    title: "删除这个章节？",
+    message: `「${series?.title || "作品"} · ${chapter?.label || "章节"}」会从漫画柜移除，已导出的图片文件仍保留在本地。`,
+    okText: "删除章节",
+  });
+  if (!confirmed) return;
+  try {
+    await api(
+      `/api/library/${encodeURIComponent(seriesId)}/chapters/${encodeURIComponent(chapterId)}`,
+      { method: "DELETE" },
+    );
+    await loadLibrary(true);
+    if (!libraryData.series.some((item) => item.id === seriesId)) closeLibraryDetail();
+    toast("已从漫画柜删除该章节。");
+  } catch (error) {
+    showError(error);
+  }
+}
+async function deleteShelfSeries(seriesId) {
+  const series = libraryData.series.find((item) => item.id === seriesId);
+  if (!series) return;
+  const confirmed = await askConfirm({
+    title: "删除这部作品？",
+    message: `《${series.title}》及其 ${series.chapterCount} 个章节会从漫画柜移除，已导出的图片文件仍保留在本地。`,
+    okText: "删除作品",
+  });
+  if (!confirmed) return;
+  try {
+    await api(`/api/library/${encodeURIComponent(seriesId)}`, { method: "DELETE" });
+    closeLibraryDetail();
+    await loadLibrary(true);
+    toast("已从漫画柜删除这部作品。");
+  } catch (error) {
+    showError(error);
+  }
+}
+function openRenameDialog() {
+  const series = libraryData.series.find((item) => item.id === libraryOpenSeries);
+  if (!series) return;
+  $("#library-rename-input").value = series.title;
+  openDialog($("#library-rename-dialog"));
+  setTimeout(() => $("#library-rename-input").select(), 40);
+}
+async function submitRename(event) {
+  event.preventDefault();
+  const seriesId = libraryOpenSeries;
+  const title = $("#library-rename-input").value.trim();
+  if (!seriesId) return;
+  if (!title) return showError("作品名称不能为空。");
+  const submit = $("#library-rename-form button[type=submit]");
+  submit.disabled = true;
+  try {
+    const result = await api(`/api/library/${encodeURIComponent(seriesId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    });
+    closeDialog($("#library-rename-dialog"));
+    libraryOpenSeries = result.id;
+    await loadLibrary(true);
+    toast(result.merged ? "名称重复，已合并到同名作品。" : "作品名称已更新。");
+  } catch (error) {
+    showError(error);
+  } finally {
+    submit.disabled = false;
+  }
 }
 function updatePreview() {
   const page = currentPage();
@@ -992,6 +1383,7 @@ function refreshProjectUI() {
   $("#sample-badge").hidden = !project.isSample;
   $("#target-language").value = project.language || "zh-CN";
   $("#narration-tone").value = project.tone || "story";
+  $("#translation-model").value = project.translationModel;
   $("#voice-select").value = project.voice;
   $("#voice-speed").value = project.speed || 1;
   $("#voice-speed-value").textContent =
@@ -1259,6 +1651,7 @@ async function importSelectedChapters() {
   const selected = $$("#chapter-list .chapter-check:checked").map((box) => ({
     id: box.dataset.chapterId,
     title: box.dataset.chapterTitle || "",
+    seriesTitle: currentChapterManga?.title || "",
   }));
   if (!selected.length) return toast("请先勾选要导入的章节。");
   if (importBusy) return showError("已有漫画正在导入，请稍候完成后再添加。 ");
@@ -1290,6 +1683,7 @@ async function importSelectedChapters() {
   }
 }
 async function chooseManga(manga) {
+  currentChapterManga = manga || null;
   $("#chapters-title").textContent = manga.title || "选择漫画章节";
   $("#chapter-list").innerHTML =
     '<div class="loading-state"><span class="spinner"></span>正在查找可用章节…</div>';
@@ -1416,6 +1810,28 @@ function updateEngineStatus() {
       : "视频引擎就绪 · 待配置视觉模型";
   $("#voice-engine-tag").textContent = "在线配音";
 }
+function translationModelAvailable(provider) {
+  if (provider && apiStatus.localVisionInstalled === undefined) return false;
+  if (provider === "local") return apiStatus.localVisionInstalled;
+  if (provider === "cloud") return apiStatus.configured && Boolean(apiSettings.visionModel?.trim());
+  return apiStatus.visionConfigured;
+}
+function updateTranslationModels() {
+  const select = $("#translation-model");
+  select.disabled = apiStatus.localVisionInstalled === undefined;
+  if (select.disabled) return;
+  const local = select.querySelector('option[value="local"]');
+  const cloud = select.querySelector('option[value="cloud"]');
+  const localName = "本机 Qwen3-VL 4B";
+  const cloudName = apiSettings.visionModel?.trim() || "自定义视觉 API";
+  local.disabled = !translationModelAvailable("local");
+  cloud.disabled = !translationModelAvailable("cloud");
+  local.textContent = local.disabled ? `${localName}（未安装）` : localName;
+  cloud.textContent = cloud.disabled ? "自定义视觉 API（待配置）" : `${cloudName}（自定义 API）`;
+  const defaultName = apiSettings.visionProvider === "local" ? localName : cloudName;
+  select.querySelector('option[value=""]').textContent = `跟随设置 · ${defaultName}`;
+  select.value = project.translationModel;
+}
 async function checkStatus() {
   try {
     const [status, settings] = await Promise.all([
@@ -1429,6 +1845,7 @@ async function checkStatus() {
       apiKey: settings.apiKey || "",
     };
     updateEngineStatus();
+    updateTranslationModels();
   } catch {
     $("#engine-dot").style.background = "#d39b64";
     $("#engine-status").textContent = "本地服务未连接";
@@ -1737,12 +2154,19 @@ async function pollJob(id) {
       updateToastJob(existing);
       if (existing.status === "completed") {
         applyJobOutput(existing);
-        if (previousStatus !== "completed")
+        if (previousStatus !== "completed") {
+          const shelf = existing.shelf;
           toast(
-            existing.result?.url
-              ? "视频已完成，可以从任务队列下载。"
-              : jobTypeName(existing.type) + "已完成。",
+            shelf?.count > 1
+              ? `已把 ${shelf.count} 个章节归入漫画柜，可随时回看。`
+              : shelf?.seriesTitle
+                ? `「${shelf.chapterLabel}」已归入《${shelf.seriesTitle}》，可在漫画柜回看。`
+                : existing.result?.url
+                  ? "视频已完成，可以从任务队列下载。"
+                  : jobTypeName(existing.type) + "已完成。",
           );
+        }
+        if (existing.shelf) void refreshLibraryQuietly();
         if (existing.result?.url) switchView("jobs");
         break;
       }
@@ -1764,7 +2188,9 @@ async function startJob(type, pages = null) {
   const selectedPages = pages || includedPages();
   if (!selectedPages.length)
     return showError("请在漫画分镜中选择至少一页用于视频。");
-  if ((type === "translate" || type === "pipeline") && !apiStatus.visionConfigured) {
+  const visionProvider = type === "translate" ? project.translationModel : "";
+  if ((type === "translate" || type === "pipeline") && !translationModelAvailable(visionProvider)) {
+    if (visionProvider === "local") return showError("本机视觉模型未安装，请选择可用的翻译模型。");
     populateSettingsDialog();
     openDialog($("#settings-dialog"));
     return showError("请先连接视觉模型，以自动识别、翻译漫画。");
@@ -1784,15 +2210,18 @@ async function startJob(type, pages = null) {
   requestBusy = true;
   const inputSnapshot = structuredClone(selectedPages);
   const requestPages = type === "translate"
-    ? inputSnapshot.map(({ id, url, imageUrl, name, narration, duration }) => ({
+    ? inputSnapshot.map(({ id, url, imageUrl, name, narration, duration, series, chapter }) => ({
         id,
         url: url || imageUrl,
         name,
         narration,
         duration,
+        series,
+        chapter,
       }))
     : inputSnapshot;
   const settingsSnapshot = productionSettings();
+  if (visionProvider) settingsSnapshot.visionProvider = visionProvider;
   const projectId = project.projectId;
   const title = project.title;
   try {
@@ -2195,7 +2624,7 @@ async function loadPixivSeries(page = 1) {
       body: JSON.stringify({ url: $("#pixiv-url").value.trim(), cookie: $("#pixiv-cookie").value, page }),
     });
     pixivPage = data.page;
-    results.innerHTML = data.works.map((work) => `<div class="chapter-row"><div><h3>${escapeHTML(work.title)}</h3><p>${work.pageCount ? `${Number(work.pageCount)} 页` : "页数未知"}${work.unavailable ? " · 无法访问" : ""}</p></div><button class="button secondary" type="button" data-pixiv-import="${escapeHTML(work.id)}" ${work.unavailable ? "disabled" : ""}>导入作品</button></div>`).join("") || '<p class="chapter-empty">该页没有可访问的作品。</p>';
+    results.innerHTML = data.works.map((work) => `<div class="chapter-row"><div><h3>${escapeHTML(work.title)}</h3><p>${work.pageCount ? `${Number(work.pageCount)} 页` : "页数未知"}${work.unavailable ? " · 无法访问" : ""}</p></div><button class="button secondary" type="button" data-pixiv-import="${escapeHTML(work.id)}" data-pixiv-title="${escapeHTML(work.title || "")}" ${work.unavailable ? "disabled" : ""}>导入作品</button></div>`).join("") || '<p class="chapter-empty">该页没有可访问的作品。</p>';
     results.insertAdjacentHTML("beforeend", `<div class="chapter-controls"><span>第 ${data.page} 页 · 共 ${data.total} 部</span>${data.page > 1 ? '<button type="button" class="button secondary" data-pixiv-page="prev">上一页</button>' : ""}${data.hasNext ? '<button type="button" class="button secondary" data-pixiv-page="next">下一页</button>' : ""}</div>`);
   } catch (error) {
     results.textContent = error.message;
@@ -2215,7 +2644,7 @@ $("#pixiv-results").addEventListener("click", async (event) => {
   updateImportProgress("正在读取 Pixiv 漫画页面…", null);
   const stopMonitoring = monitorRemoteImport(progressId);
   try {
-    const result = await api("/api/pixiv/import", { method: "POST", body: JSON.stringify({ id: button.dataset.pixivImport, cookie: $("#pixiv-cookie").value, progressId }) });
+    const result = await api("/api/pixiv/import", { method: "POST", body: JSON.stringify({ id: button.dataset.pixivImport, title: button.dataset.pixivTitle || "", cookie: $("#pixiv-cookie").value, progressId }) });
     importPages(result.pages);
     finishImportProgress(`已导入 ${result.pages.length} 张漫画页面。`);
   } catch (error) {
@@ -2273,6 +2702,58 @@ $("#chapter-select-none").addEventListener("click", () => {
   updateChapterSelection();
 });
 $("#chapter-import-selected").addEventListener("click", () => void importSelectedChapters());
+$("#archive-comic").addEventListener("click", () => void archiveCurrentProject());
+$("#library-search").addEventListener("input", (event) => {
+  libraryQuery = event.target.value;
+  renderLibrary();
+});
+$("#library-refresh").addEventListener("click", () => void loadLibrary(true));
+$("#library-empty-translate").addEventListener("click", () => switchView("translation"));
+$("#library-back").addEventListener("click", () => closeLibraryDetail());
+$("#library-grid").addEventListener("click", (event) => {
+  const card = event.target.closest("[data-library-series]");
+  if (card) openLibrarySeries(card.dataset.librarySeries);
+});
+$("#library-chapters").addEventListener("click", (event) => {
+  const read = event.target.closest("[data-read-chapter]");
+  if (read) return void openReader(read.dataset.series, read.dataset.readChapter);
+  const load = event.target.closest("[data-load-chapter]");
+  if (load) return void loadChapterIntoProject(load.dataset.series, load.dataset.loadChapter);
+  const remove = event.target.closest("[data-delete-chapter]");
+  if (remove)
+    return void deleteShelfChapter(remove.dataset.series, remove.dataset.deleteChapter);
+});
+$("#library-rename").addEventListener("click", () => openRenameDialog());
+$("#library-rename-form").addEventListener("submit", (event) => void submitRename(event));
+$("#library-rename-dialog").addEventListener("click", (event) => {
+  if (event.target.closest("[data-close]")) closeDialog($("#library-rename-dialog"));
+});
+$("#library-delete-series").addEventListener("click", () => void deleteShelfSeries(libraryOpenSeries));
+$("#reader-close").addEventListener("click", () => closeReader());
+$("#reader-prev").addEventListener("click", () => readerStep(-1));
+$("#reader-next").addEventListener("click", () => readerStep(1));
+$("#reader-load").addEventListener("click", () => {
+  if (!readerChapter) return;
+  const target = { seriesId: readerChapter.seriesId, chapterId: readerChapter.id };
+  closeReader();
+  void loadChapterIntoProject(target.seriesId, target.chapterId);
+});
+document.addEventListener("keydown", (event) => {
+  if (!$("#library-reader-dialog").open) return;
+  if (event.target.closest?.("input, textarea, select")) return;
+  if (event.key === "ArrowLeft") {
+    event.preventDefault();
+    readerStep(-1);
+  } else if (event.key === "ArrowRight") {
+    event.preventDefault();
+    readerStep(1);
+  }
+});
+$("#library-reader-dialog").addEventListener("close", () => {
+  readerToken += 1;
+  readerChapter = null;
+  readerIndex = 0;
+});
 $$(".nav-item[data-view]").forEach((button) =>
   button.addEventListener("click", () => switchView(button.dataset.view)),
 );
@@ -2333,6 +2814,10 @@ $("#settings-form").addEventListener("submit", async (event) => {
   }
 });
 $("#translate-button").addEventListener("click", () => switchView("translation"));
+$("#translation-model").addEventListener("change", (event) => {
+  project.translationModel = event.target.value;
+  persistProject();
+});
 $("#translate-comic").addEventListener("click", () => {
   if (!project.pages.length) return showError("请先导入整篇漫画的页面。");
   if (activeJobs.some((job) => job.projectId === project.projectId && job.type === "translate" && isRunning(job)))
@@ -2575,6 +3060,7 @@ refreshProjectUI();
 fitPreview();
 persistProject();
 checkStatus();
+void loadLibrary();
 activeJobs.filter(isRunning).forEach((job) => pollJob(job.id));
 updateJobBadge();
 setInterval(() => {

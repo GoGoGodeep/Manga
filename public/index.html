@@ -30,6 +30,10 @@
           <button class="nav-item" data-view="translation">
             <span data-icon="languages"></span><span>漫画翻译</span>
           </button>
+          <button class="nav-item" data-view="library">
+            <span data-icon="books"></span><span>漫画柜</span
+            ><span class="nav-count" id="library-count" hidden>0</span>
+          </button>
           <button class="nav-item" data-view="jobs">
             <span class="queue-icon" data-icon="layers"></span
             ><span>任务队列</span
@@ -451,16 +455,29 @@
               <h1>漫画翻译<span class="heading-dot">.</span></h1>
               <p>识别整篇漫画中的对白与拟声词，把译文放回原文位置。</p>
             </div>
-            <div class="translation-actions">
-              <button class="button ghost" id="translation-import" type="button">
-                <span data-icon="upload"></span>导入漫画
-              </button>
-              <button class="button secondary" id="translate-page" type="button">
-                <span data-icon="languages"></span>翻译当前页
-              </button>
-              <button class="button primary" id="translate-comic" type="button">
-                <span data-icon="sparkles"></span>翻译整篇漫画
-              </button>
+            <div class="translation-tools">
+              <div class="translation-model-field">
+                <label for="translation-model">翻译模型</label>
+                <select id="translation-model" disabled>
+                  <option value="">跟随设置</option>
+                  <option value="local">本机 Qwen3-VL 4B</option>
+                  <option value="cloud">自定义视觉 API</option>
+                </select>
+              </div>
+              <div class="translation-actions">
+                <button class="button ghost" id="translation-import" type="button">
+                  <span data-icon="upload"></span>导入漫画
+                </button>
+                <button class="button ghost" id="archive-comic" type="button">
+                  <span data-icon="books"></span>存入漫画柜
+                </button>
+                <button class="button secondary" id="translate-page" type="button">
+                  <span data-icon="languages"></span>翻译当前页
+                </button>
+                <button class="button primary" id="translate-comic" type="button">
+                  <span data-icon="sparkles"></span>翻译整篇漫画
+                </button>
+              </div>
             </div>
           </div>
           <div class="translation-status" id="translation-status" aria-live="polite">
@@ -508,6 +525,68 @@
               </div>
             </section>
           </div>
+        </section>
+
+        <section class="view library-view" id="view-library" hidden>
+          <div class="library-heading">
+            <div>
+              <div class="eyebrow">MANGA SHELF</div>
+              <h1>漫画柜<span class="heading-dot">.</span></h1>
+              <p>译完的章节自动按作品归柜，随时回看、续译或载入工作台。</p>
+            </div>
+            <div class="library-actions">
+              <label class="library-search">
+                <span data-icon="search"></span>
+                <input
+                  id="library-search"
+                  type="search"
+                  placeholder="搜索作品或章节"
+                  autocomplete="off"
+                  aria-label="搜索作品或章节"
+                />
+              </label>
+              <button class="button ghost" id="library-refresh" type="button">
+                <span data-icon="refresh"></span>刷新
+              </button>
+            </div>
+          </div>
+          <div class="library-summary" id="library-summary"></div>
+          <div class="library-grid" id="library-grid"></div>
+          <div class="library-empty" id="library-empty" hidden>
+            <span data-icon="books"></span>
+            <h2>漫画柜还是空的</h2>
+            <p>
+              翻译完成一个章节后，会自动归入对应作品。也可以在漫画翻译页点击「存入漫画柜」手动归档。
+            </p>
+            <button class="button secondary" id="library-empty-translate" type="button">
+              去翻译漫画
+            </button>
+          </div>
+          <section class="library-detail" id="library-detail" hidden>
+            <button class="text-button library-back" id="library-back" type="button">
+              <span data-icon="arrow-right"></span>返回漫画柜
+            </button>
+            <header class="library-detail-head">
+              <div class="library-detail-cover" id="library-detail-cover"></div>
+              <div class="library-detail-info">
+                <div class="eyebrow">COLLECTED WORK</div>
+                <h2 id="library-detail-title"></h2>
+                <p id="library-detail-meta"></p>
+                <div class="library-detail-actions">
+                  <button class="button ghost" id="library-rename" type="button">
+                    <span data-icon="sliders"></span>重命名作品
+                  </button>
+                  <button class="button ghost danger" id="library-delete-series" type="button">
+                    <span data-icon="trash"></span>删除作品
+                  </button>
+                </div>
+              </div>
+            </header>
+            <div class="library-chapters" id="library-chapters"></div>
+            <p class="library-hint">
+              删除只会移除漫画柜中的记录，已导出的图片文件与工作台项目不会被删除。
+            </p>
+          </section>
         </section>
 
         <section class="view jobs-view" id="view-jobs" hidden>
@@ -620,12 +699,14 @@
       <div class="chapter-selection" id="chapter-selection" hidden>
         <span id="chapter-selection-count">已选 0 章</span>
         <div class="chapter-selection-actions">
-          <button type="button" class="text-button" id="chapter-select-all">
-            全选
-          </button>
-          <button type="button" class="text-button" id="chapter-select-none">
-            清空
-          </button>
+          <span class="chapter-selection-toggles">
+            <button type="button" class="text-button" id="chapter-select-all">
+              全选
+            </button>
+            <button type="button" class="text-button" id="chapter-select-none">
+              清空
+            </button>
+          </span>
           <button
             type="button"
             class="button primary"
@@ -680,6 +761,53 @@
           删除
         </button>
       </div>
+    </dialog>
+    <dialog class="modal library-reader-dialog" id="library-reader-dialog">
+      <div class="reader-head">
+        <div>
+          <span class="eyebrow" id="reader-series">MANGA SHELF</span>
+          <h2 id="reader-title">章节</h2>
+        </div>
+        <button class="icon-button" id="reader-close" type="button" aria-label="关闭">
+          <span data-icon="x"></span>
+        </button>
+      </div>
+      <div class="reader-stage" id="reader-stage">
+        <div class="reader-canvas" id="reader-canvas">
+          <img id="reader-image" alt="漫画页面" />
+          <div class="comic-translation-layer" id="reader-layer"></div>
+        </div>
+      </div>
+      <div class="reader-footer">
+        <button class="button ghost" id="reader-prev" type="button">上一页</button>
+        <span id="reader-progress">1 / 1</span>
+        <button class="button ghost" id="reader-next" type="button">下一页</button>
+        <button class="button secondary" id="reader-load" type="button">
+          <span data-icon="upload"></span>载入工作台
+        </button>
+      </div>
+    </dialog>
+    <dialog class="modal" id="library-rename-dialog">
+      <form id="library-rename-form">
+        <div class="modal-heading">
+          <div>
+            <div class="eyebrow">RENAME WORK</div>
+            <h2>重命名作品</h2>
+          </div>
+          <button type="button" class="icon-button modal-close" aria-label="关闭">
+            <span data-icon="x"></span>
+          </button>
+        </div>
+        <label class="field-label" for="library-rename-input">作品名称</label>
+        <input id="library-rename-input" maxlength="120" autocomplete="off" />
+        <p class="field-hint">
+          章节会保留在这部作品里。名称与已有作品重复时会自动合并。
+        </p>
+        <div class="modal-actions">
+          <button class="button ghost" type="button" data-close>取消</button>
+          <button class="button primary" type="submit">保存名称</button>
+        </div>
+      </form>
     </dialog>
     <div class="task-toast" id="task-toast" hidden>
       <div class="task-toast-top">
