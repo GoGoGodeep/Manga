@@ -1,0 +1,718 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+    <meta name="theme-color" content="#f5faf8" />
+    <title>漫序 · 漫画视频工作室</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Nunito:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="rail">
+        <a href="#workspace" class="brand" aria-label="漫序工作台"
+          ><span class="brand-mark"><i></i><i></i><i></i></span
+          ><span>漫序<span class="brand-en">MANSU</span></span></a
+        >
+        <nav class="primary-nav" aria-label="主导航">
+          <button class="nav-item active" data-view="workspace">
+            <span data-icon="panels"></span><span>工作台</span>
+          </button>
+          <button class="nav-item" data-view="search">
+            <span data-icon="search"></span><span>每日更新</span>
+          </button>
+          <button class="nav-item" data-view="translation">
+            <span data-icon="languages"></span><span>漫画翻译</span>
+          </button>
+          <button class="nav-item" data-view="jobs">
+            <span class="queue-icon" data-icon="layers"></span
+            ><span>任务队列</span
+            ><span class="nav-count" id="queue-count" hidden>0</span>
+          </button>
+        </nav>
+        <div class="rail-bottom">
+          <button class="nav-item" id="settings-open">
+            <span data-icon="settings"></span><span>设置</span>
+          </button>
+          <div class="local-indicator" title="项目保存在本机浏览器">
+            <span></span>本地工作空间
+          </div>
+          <div class="avatar">M</div>
+        </div>
+      </aside>
+      <main>
+        <header class="app-header">
+          <div class="project-heading">
+            <span class="project-icon" data-icon="folder"></span
+            ><input
+              id="project-title"
+              aria-label="项目名称"
+              value="东京初见"
+              maxlength="80"
+            /><span class="sample-badge" id="sample-badge">示例项目</span
+            ><span class="save-status"
+              ><span></span><span id="save-text">已保存</span></span
+            >
+          </div>
+          <div class="header-actions">
+            <button class="button ghost" id="new-project">
+              <span data-icon="plus"></span><span>新建项目</span></button
+            ><button class="button primary" id="export-top">
+              <span data-icon="download"></span><span>导出视频</span>
+            </button>
+          </div>
+        </header>
+
+        <section class="view workspace-view" id="view-workspace">
+          <div class="workspace-heading">
+            <div>
+              <div class="eyebrow">COMIC TO STORY</div>
+              <h1>让故事，有声有色<span class="heading-dot">.</span></h1>
+            </div>
+            <div class="workflow-trail">
+              <span><i>1</i>导入漫画</span><b>—</b><span><i>2</i>翻译解说</span
+              ><b>—</b><span><i>3</i>配音成片</span>
+            </div>
+          </div>
+          <div class="editor-grid">
+            <section class="pages-panel" aria-label="漫画分镜">
+              <div class="panel-heading">
+                <h2>漫画分镜 <span id="page-count">03</span></h2>
+                <button
+                  class="icon-button"
+                  id="add-pages"
+                  title="添加图片"
+                  aria-label="添加图片"
+                >
+                  <span data-icon="plus"></span>
+                </button>
+              </div>
+              <div class="page-list" id="page-list"></div>
+              <button class="import-card" id="import-trigger">
+                <span data-icon="upload"></span><strong>导入漫画</strong
+                ><span>拖入图片，或点击上传</span
+                ><small>JPG · PNG · WEBP · AVIF</small>
+              </button>
+              <div class="pages-bottom">
+                <span data-icon="image"></span
+                ><span id="total-duration">3 个分镜 · 00:18</span
+                ><button
+                  class="icon-button small"
+                  id="download-project"
+                  title="保存项目 JSON"
+                  aria-label="保存项目 JSON"
+                >
+                  <span data-icon="download"></span>
+                </button>
+              </div>
+            </section>
+
+            <section class="preview-panel" aria-label="视频预览">
+              <div class="preview-toolbar">
+                <span class="preview-label"
+                  ><span data-icon="play-square"></span>画面预览</span
+                >
+                <div class="segmented" id="preview-mode">
+                  <button class="active" data-mode="caption" aria-pressed="true">成片</button
+                  ><button data-mode="original" aria-pressed="false">原图</button
+                  ><button data-mode="translation" aria-pressed="false">中文译文</button>
+                </div>
+                <button
+                  class="icon-button"
+                  id="fullscreen"
+                  title="全屏预览"
+                  aria-label="全屏预览"
+                >
+                  <span data-icon="maximize"></span>
+                </button>
+              </div>
+              <div class="stage" id="stage">
+                <div class="stage-grid"></div>
+                <div class="video-frame" id="video-frame">
+                  <img
+                    id="preview-image"
+                    src="/assets/demo-1.jpg"
+                    alt="当前漫画分镜"
+                  />
+                  <div class="frame-shade"></div>
+                  <div class="frame-top">
+                    <span class="frame-story">东京初见</span
+                    ><span class="frame-chapter">示例解说</span>
+                  </div>
+                  <div class="frame-subtitle" id="frame-subtitle">
+                    两位刚到东京的乡下人，被路边的喷水装置吸引住了。
+                  </div>
+                  <div class="frame-watermark">
+                    漫序 <span>STORY STUDIO</span>
+                  </div>
+                </div>
+                <section class="translation-preview" id="translation-preview" aria-label="当前页面中文译文" hidden>
+                  <div class="translation-preview-heading">
+                    <strong>中文译文</strong>
+                    <button class="text-button" id="edit-translation" type="button">编辑</button>
+                  </div>
+                  <div id="translation-preview-text" class="translation-preview-text"></div>
+                </section>
+                <span class="stage-aspect" id="stage-aspect">9:16 · 720P</span>
+                <div class="empty-stage" id="empty-stage" hidden>
+                  <span data-icon="image"></span>
+                  <h3>从一页漫画开始</h3>
+                  <p>导入图片，或搜索你想制作的漫画</p>
+                  <button class="button primary" id="empty-import">
+                    导入漫画
+                  </button>
+                </div>
+              </div>
+              <div class="playback">
+                <button
+                  class="icon-button"
+                  id="previous-page"
+                  title="上一分镜"
+                  aria-label="上一分镜"
+                >
+                  <span data-icon="skip-back"></span></button
+                ><button
+                  class="play-button"
+                  id="play-preview"
+                  title="播放预览"
+                  aria-label="播放预览"
+                >
+                  <span data-icon="play"></span></button
+                ><button
+                  class="icon-button"
+                  id="next-page"
+                  title="下一分镜"
+                  aria-label="下一分镜"
+                >
+                  <span data-icon="skip-forward"></span></button
+                ><span class="play-time" id="play-time"
+                  >00:00 <span>/ 00:18</span></span
+                >
+                <div class="play-progress">
+                  <div id="play-progress-fill"></div>
+                </div>
+                <button
+                  class="icon-button"
+                  id="preview-mute"
+                  title="配音预览声音"
+                  aria-label="配音预览声音"
+                  aria-pressed="false"
+                >
+                  <span data-icon="volume"></span>
+                </button>
+              </div>
+              <div class="script-panel">
+                <div class="script-heading">
+                  <div class="script-tabs" id="script-tabs">
+                    <button class="active" data-script="narration">
+                      解说文案</button
+                    ><button data-script="translation">中文译文</button
+                    ><button data-script="original">原文</button>
+                  </div>
+                  <button class="text-button" id="audition-line">
+                    <span data-icon="headphones"></span>试听本段
+                  </button>
+                </div>
+                <textarea
+                  id="script-editor"
+                  aria-label="分镜解说文案"
+                  placeholder="输入这一个分镜的解说文案…"
+                ></textarea>
+                <div class="script-footer">
+                  <span
+                    ><span class="tiny-dot"></span
+                    >可直接编辑，配音将使用解说文案</span
+                  ><span id="script-characters">23 字</span>
+                </div>
+              </div>
+            </section>
+
+            <aside class="inspector">
+              <div class="inspector-header">
+                <h2>制作设置</h2>
+                <span data-icon="sliders"></span>
+              </div>
+              <div class="inspector-scroll">
+                <section class="settings-section">
+                  <div class="section-title">
+                    <span data-icon="languages"></span>
+                    <h3>翻译与解说</h3>
+                  </div>
+                  <label class="field-label" for="target-language"
+                    >目标语言</label
+                  ><select id="target-language">
+                    <option value="zh-CN">简体中文</option></select
+                  ><label class="field-label" for="narration-tone"
+                    >文案风格</label
+                  ><select id="narration-tone">
+                    <option value="story">故事解说 · 第三人称</option>
+                    <option value="faithful">
+                      忠实翻译 · 保留对白
+                    </option></select
+                  ><button class="button secondary full" id="translate-button">
+                    <span data-icon="languages"></span>打开漫画翻译
+                  </button>
+                </section>
+                <section class="settings-section">
+                  <div class="section-title">
+                    <span data-icon="mic"></span>
+                    <h3>声音</h3>
+                    <span class="mini-tag" id="voice-engine-tag">在线配音</span>
+                  </div>
+                  <label class="field-label" for="voice-select">配音角色</label>
+                  <div class="voice-row">
+                    <select id="voice-select">
+                      <option value="edge-xiaoyi">晓伊 · 活泼少女（在线）</option>
+                      <option value="edge-xiaoxiao">晓晓 · 温柔女声（在线）</option>
+                      <option value="edge-yunxia">云夏 · 清亮少年（在线）</option>
+                      <option value="edge-yunxi">云希 · 青年男声（在线）</option>
+                      <option value="edge-yunjian">云健 · 沉稳男声（在线）</option>
+                      <option value="custom">自定义服务商音色 ID</option>
+                      <option value="alloy">Alloy · 自然中性</option>
+                      <option value="nova">Nova · 明亮女声</option>
+                      <option value="onyx">Onyx · 沉稳男声</option>
+                      <option value="shimmer">Shimmer · 温柔女声</option>
+                      <option value="coral">Coral · 叙事女声</option></select
+                    ><button
+                      class="icon-button audition-button"
+                      id="audition-voice"
+                      aria-label="试听声音"
+                      title="试听声音"
+                    >
+                      <span data-icon="play"></span>
+                    </button>
+                  </div>
+                  <p class="field-hint">在线音色需要联网，为合成声音。动漫角色原声需另行取得授权并接入支持的语音服务。</p>
+                  <div class="range-label">
+                    <label for="voice-speed">语速</label
+                    ><span id="voice-speed-value">1.0×</span>
+                  </div>
+                  <input
+                    type="range"
+                    id="voice-speed"
+                    min="0.7"
+                    max="1.5"
+                    step="0.1"
+                    value="1"
+                  />
+                  <div class="range-ends">
+                    <span>舒缓</span><span>轻快</span>
+                  </div>
+                  <button class="button secondary full" id="voice-button">
+                    <span data-icon="audio"></span>生成配音
+                  </button>
+                </section>
+                <section class="settings-section video-settings">
+                  <div class="section-title">
+                    <span data-icon="film"></span>
+                    <h3>视频</h3>
+                  </div>
+                  <div class="double-fields">
+                    <div>
+                      <label class="field-label" for="video-ratio"
+                        >画面比例</label
+                      ><select id="video-ratio">
+                        <option value="9:16">9:16 竖屏</option>
+                        <option value="16:9">16:9 横屏</option>
+                        <option value="1:1">1:1 方形</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label class="field-label" for="resolution">分辨率</label
+                      ><select id="resolution">
+                        <option value="720">720P</option>
+                        <option value="1080">1080P</option>
+                      </select>
+                    </div>
+                  </div>
+                  <label class="toggle-row"
+                    ><span>中文字幕</span
+                    ><input id="video-subtitles" type="checkbox" checked /><span
+                      class="switch"
+                    ></span></label
+                  ><label class="toggle-row"
+                    ><span>镜头缓慢推进</span
+                    ><input id="video-motion" type="checkbox" checked /><span
+                      class="switch"
+                    ></span
+                  ></label>
+                  <div class="frame-options">
+                    <div>
+                      <label for="frame-duration">分镜时长</label
+                      ><span>配音生成后自动匹配</span>
+                    </div>
+                    <input
+                      type="number"
+                      id="frame-duration"
+                      min="1"
+                      max="120"
+                      step="0.5"
+                      value="6"
+                    /><span>秒</span>
+                  </div>
+                </section>
+              </div>
+              <div class="inspector-bottom">
+                <div class="ready-state">
+                  <span id="engine-dot"></span
+                  ><span id="engine-status">正在检查制作引擎</span
+                  ><button id="engine-settings" class="text-button">
+                    设置<span data-icon="arrow-up-right"></span>
+                  </button>
+                </div>
+                <button
+                  class="button primary full generate-button"
+                  id="pipeline-button"
+                >
+                  <span data-icon="sparkles"></span>一键生成视频<span
+                    data-icon="arrow-right"
+                  ></span>
+                </button>
+              </div>
+            </aside>
+          </div>
+          <div class="workspace-footer">
+            <span
+              ><span class="tiny-dot"></span>
+              图片、译文与解说在这里汇成一个故事</span
+            ><button class="text-button" id="srt-download">
+              <span data-icon="captions"></span>导出字幕
+            </button>
+          </div>
+        </section>
+
+        <section class="view search-view" id="view-search" hidden>
+          <div class="view-title">
+            <div class="eyebrow">DAILY MANGA</div>
+            <h1>每日漫画更新<span class="heading-dot">.</span></h1>
+            <p>按北京时间展示今日发布的章节。日文原版可前往官方阅读，MangaDex 条目可查看并导入可用章节。</p>
+          </div>
+          <div class="daily-controls" id="daily-controls">
+            <label for="daily-genre">题材</label>
+            <select id="daily-genre" aria-label="选择漫画题材">
+              <option value="">全部题材</option>
+            </select>
+            <button class="button secondary" id="daily-refresh" type="button">
+              <span data-icon="refresh"></span>刷新今日更新
+            </button>
+          </div>
+          <details class="pixiv-import">
+            <summary>导入 Pixiv 漫画系列</summary>
+            <form id="pixiv-form" class="pixiv-form">
+              <label for="pixiv-url">系列链接</label>
+              <input id="pixiv-url" type="url" placeholder="https://www.pixiv.net/user/.../series/..." value="https://www.pixiv.net/user/58102645/series/229315" required />
+              <label for="pixiv-cookie">Pixiv Cookie（按需填写）</label>
+              <input id="pixiv-cookie" type="password" autocomplete="off" placeholder="公开作品可留空" />
+              <button class="button secondary" type="submit">查找系列作品</button>
+            </form>
+            <p class="pixiv-help">Cookie 仅在当前页面使用。选择作品后按原页顺序导入。</p>
+            <div id="pixiv-results" aria-live="polite"></div>
+          </details>
+          <form class="search-form" id="search-form">
+            <span data-icon="search"></span
+            ><input
+              id="search-query"
+              placeholder="按作品名称搜索（可选）"
+              aria-label="漫画名称"
+            /><select id="search-language" aria-label="原文语言">
+              <option value="ja">日语原作</option>
+              <option value="ko">韩语原作</option>
+              <option value="zh">中文原作</option>
+              <option value="en">英语原作</option></select
+            ><button class="button primary" type="submit">
+              搜索漫画<span data-icon="arrow-right"></span>
+            </button>
+          </form>
+          <div class="search-summary" id="search-summary">
+            <span>DAILY MANGA</span><span>正在加载今日更新</span>
+          </div>
+          <div class="search-results" id="search-results">
+            <div class="search-empty">
+              <span data-icon="search"></span>
+              <h3>故事从好奇开始</h3>
+              <p>输入作品名称，寻找想要制作的漫画。</p>
+              <button class="text-button" id="search-local-import">
+                或导入本地漫画<span data-icon="arrow-up-right"></span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section class="view translation-view" id="view-translation" hidden>
+          <div class="translation-heading">
+            <div>
+              <div class="eyebrow">MANGA TRANSLATION</div>
+              <h1>漫画翻译<span class="heading-dot">.</span></h1>
+              <p>识别整篇漫画中的对白与拟声词，把译文放回原文位置。</p>
+            </div>
+            <div class="translation-actions">
+              <button class="button ghost" id="translation-import" type="button">
+                <span data-icon="upload"></span>导入漫画
+              </button>
+              <button class="button secondary" id="translate-page" type="button">
+                <span data-icon="languages"></span>翻译当前页
+              </button>
+              <button class="button primary" id="translate-comic" type="button">
+                <span data-icon="sparkles"></span>翻译整篇漫画
+              </button>
+            </div>
+          </div>
+          <div class="translation-status" id="translation-status" aria-live="polite">
+            <span class="tiny-dot"></span><span id="translation-status-text">导入漫画后即可开始翻译</span>
+            <button class="text-button" id="translation-retry-failed" type="button" hidden>
+              <span data-icon="refresh"></span>重试失败页
+            </button>
+            <span id="translation-page-count">0 页</span>
+          </div>
+          <div class="translation-layout" id="translation-layout">
+            <aside class="translation-pages-panel" aria-label="漫画页">
+              <div class="translation-panel-heading">
+                <h2>漫画页</h2><span id="translation-list-count">0</span>
+              </div>
+              <div class="translation-page-list" id="translation-page-list"></div>
+              <button class="translation-add-page" id="translation-add-page" type="button">
+                <span data-icon="plus"></span>添加漫画页
+              </button>
+            </aside>
+            <section class="translation-workspace" id="translation-workspace" aria-label="译文预览与编辑">
+              <div class="translation-canvas-toolbar">
+                <div><strong id="translation-current-name">选择一页漫画</strong><span id="translation-current-progress"></span></div>
+                <div class="translation-canvas-actions">
+                  <span class="translation-canvas-hint" id="translation-canvas-hint">译文会覆盖原字幕位置</span>
+                  <button class="button ghost" id="download-translated-page" type="button" disabled>
+                    <span data-icon="download"></span>下载译图
+                  </button>
+                </div>
+              </div>
+              <div class="translation-canvas-area" id="translation-canvas-area">
+                <div class="translation-empty" id="translation-empty">
+                  <span data-icon="image"></span>
+                  <h2>把漫画译成你的语言</h2>
+                  <p>导入整篇漫画，再翻译所有页面。每段译文会对齐原文所在位置。</p>
+                  <button class="button secondary" id="translation-empty-import" type="button">导入漫画</button>
+                </div>
+                <div class="translation-canvas" id="translation-canvas" hidden>
+                  <img id="translation-image" alt="当前漫画页">
+                  <div class="comic-translation-layer" id="comic-translation-layer"></div>
+                </div>
+              </div>
+              <div class="translation-editor" id="translation-editor">
+                <div class="translation-editor-heading"><div><h2>文字与译文</h2><span id="translation-block-count">0 段文字</span></div><span>可直接修改译文</span></div>
+                <div class="translation-block-list" id="translation-block-list"></div>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <section class="view jobs-view" id="view-jobs" hidden>
+          <div class="view-title">
+            <div class="eyebrow">PRODUCTION QUEUE</div>
+            <h1>故事正在成形<span class="heading-dot">.</span></h1>
+            <p>查看翻译、配音和视频合成进度，下载已完成的作品。</p>
+          </div>
+          <div class="jobs-toolbar" id="jobs-toolbar" hidden>
+            <span id="jobs-toolbar-count">0 个任务</span>
+            <button class="text-button" id="jobs-clear-finished" type="button">
+              <span data-icon="trash"></span>清理已结束任务
+            </button>
+          </div>
+          <div id="jobs-list" class="jobs-list"></div>
+        </section>
+      </main>
+    </div>
+    <input
+      type="file"
+      id="file-input"
+      multiple
+      accept="image/jpeg,image/png,image/webp,image/gif,image/avif"
+      hidden
+    />
+    <dialog id="settings-dialog" class="modal settings-modal">
+      <form id="settings-form">
+        <div class="modal-heading">
+          <div>
+            <div class="eyebrow">WORKSPACE SETTINGS</div>
+            <h2>连接你的创作引擎</h2>
+          </div>
+          <button
+            type="button"
+            class="icon-button modal-close"
+            aria-label="关闭设置"
+          >
+            <span data-icon="x"></span>
+          </button>
+        </div>
+        <p class="modal-description">
+          配置视觉模型以识别漫画、翻译并生成解说。预设配音使用在线合成音色。
+        </p>
+        <label class="field-label" for="vision-provider">视觉模型来源</label>
+        <select id="vision-provider">
+          <option value="local">本机 Qwen3-VL 4B</option>
+          <option value="cloud">自定义视觉 API</option>
+        </select>
+        <label class="field-label" for="api-base">自定义服务 API 地址</label
+        ><input
+          id="api-base"
+          type="url"
+          placeholder="https://api.openai.com/v1"
+          required
+        /><label class="field-label" for="api-key">API Key</label>
+        <div class="password-field">
+          <input
+            id="api-key"
+            type="password"
+            autocomplete="off"
+            placeholder="输入 API Key"
+          /><button
+            class="icon-button"
+            type="button"
+            id="toggle-key"
+            aria-label="显示或隐藏 API Key"
+          >
+            <span data-icon="eye"></span>
+          </button>
+        </div>
+        <p class="field-hint">
+          本机视觉模型无需密钥。自定义视觉或语音服务的密钥保存在本机服务端。
+        </p>
+        <div class="double-fields">
+          <div>
+            <label class="field-label" for="vision-model">自定义视觉模型</label
+            ><input id="vision-model" placeholder="gpt-4.1-mini" required />
+          </div>
+          <div>
+            <label class="field-label" for="tts-model">配音模型</label
+            ><input id="tts-model" placeholder="gpt-4o-mini-tts" required />
+          </div>
+        </div>
+        <label class="field-label" for="custom-voice">自定义语音音色 ID</label>
+        <input id="custom-voice" placeholder="填写语音服务商提供的音色 ID" />
+        <div class="settings-engine-status" id="settings-engine-status"></div>
+        <p class="form-error" id="settings-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button type="button" class="button ghost modal-close">取消</button
+          ><button type="submit" class="button primary" id="save-settings">
+            <span data-icon="check"></span>保存设置
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="chapters-dialog" class="modal chapters-modal">
+      <div class="modal-heading">
+        <div>
+          <div class="eyebrow">CHAPTERS</div>
+          <h2 id="chapters-title">选择漫画章节</h2>
+        </div>
+        <button class="icon-button modal-close" aria-label="关闭章节">
+          <span data-icon="x"></span>
+        </button>
+      </div>
+      <p class="chapter-hint" id="chapter-hint">
+        可勾选多个章节一次导入，页面按章节顺序拼接。
+      </p>
+      <div id="chapter-list" class="chapter-list"></div>
+      <div class="chapter-selection" id="chapter-selection" hidden>
+        <span id="chapter-selection-count">已选 0 章</span>
+        <div class="chapter-selection-actions">
+          <button type="button" class="text-button" id="chapter-select-all">
+            全选
+          </button>
+          <button type="button" class="text-button" id="chapter-select-none">
+            清空
+          </button>
+          <button
+            type="button"
+            class="button primary"
+            id="chapter-import-selected"
+            disabled
+          >
+            导入所选章节
+          </button>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="new-dialog" class="modal new-modal">
+      <div class="modal-heading">
+        <h2>开始一个新故事</h2>
+        <button class="icon-button modal-close" aria-label="关闭">
+          <span data-icon="x"></span>
+        </button>
+      </div>
+      <p class="modal-description">
+        新建项目会替换当前工作台内容，可先保存当前项目。
+      </p>
+      <label class="field-label" for="new-title">项目名称</label
+      ><input id="new-title" placeholder="未命名故事" maxlength="80" />
+      <div class="modal-actions">
+        <button class="button ghost" id="new-save-first">
+          <span data-icon="download"></span>保存当前项目</button
+        ><button class="button primary" id="confirm-new">
+          新建项目<span data-icon="arrow-right"></span>
+        </button>
+      </div>
+    </dialog>
+    <dialog id="confirm-dialog" class="modal confirm-modal">
+      <div class="modal-heading">
+        <div>
+          <div class="eyebrow">CONFIRM</div>
+          <h2 id="confirm-title">确认操作</h2>
+        </div>
+        <button
+          type="button"
+          class="icon-button"
+          id="confirm-close"
+          aria-label="关闭"
+        >
+          <span data-icon="x"></span>
+        </button>
+      </div>
+      <p class="modal-description" id="confirm-message"></p>
+      <div class="modal-actions">
+        <button type="button" class="button ghost" id="confirm-cancel">
+          取消</button
+        ><button type="button" class="button danger" id="confirm-ok">
+          删除
+        </button>
+      </div>
+    </dialog>
+    <div class="task-toast" id="task-toast" hidden>
+      <div class="task-toast-top">
+        <span class="spinner"></span
+        ><strong id="task-toast-title">正在准备</strong
+        ><button
+          class="icon-button small"
+          id="show-active-job"
+          aria-label="查看任务"
+        >
+          <span data-icon="arrow-up-right"></span>
+        </button>
+      </div>
+      <div class="task-progress"><span id="task-toast-progress"></span></div>
+      <span id="task-toast-message">正在创建任务…</span>
+    </div>
+    <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+    <section class="manga-import-progress" id="manga-import-progress" aria-live="polite" hidden>
+      <div class="manga-import-progress-heading">
+        <span data-icon="upload"></span><strong id="manga-import-progress-title">正在导入漫画</strong><span id="manga-import-progress-value">0%</span>
+      </div>
+      <p id="manga-import-progress-message">准备导入图片…</p>
+      <div class="manga-import-progress-track" id="manga-import-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <span id="manga-import-progress-fill"></span>
+      </div>
+    </section>
+    <div class="drop-overlay" id="drop-overlay" hidden>
+      <div>
+        <span data-icon="upload"></span>
+        <h2>松开以导入漫画</h2>
+        <p>图片会按文件名顺序生成分镜</p>
+      </div>
+    </div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

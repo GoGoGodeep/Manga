@@ -1,0 +1,16 @@
+﻿{
+  "collection": "演示漫画",
+  "sourceTitle": "田吾作と杢兵衛の東京見物",
+  "creator": "北澤樂天 (Rakuten Kitazawa)",
+  "originalYear": 1902,
+  "source": "https://commons.wikimedia.org/wiki/File:Tagosaku_to_Mokube_no_Tokyo_Kenbutsu.jpg",
+  "originalImage": "source-tokyo.jpg",
+  "sourceImage": "https://upload.wikimedia.org/wikipedia/commons/9/94/Tagosaku_to_Mokube_no_Tokyo_Kenbutsu.jpg",
+  "attribution": "Kitazawa Rakuten / Wikimedia Commons / Japan public domain",
+  "rightsNote": "The Commons file page identifies the work as public domain in Japan and notes that a separate United States public-domain tag is missing.",
+  "panels": [
+    { "file": "demo-1.jpg", "scene": "The pair first examine a new urban water fountain.", "crop": [295, 8, 291, 283] },
+    { "file": "demo-2.jpg", "scene": "One of the pair bends down to investigate.", "crop": [11, 285, 292, 288] },
+    { "file": "demo-3.jpg", "scene": "A splash surprises them as they investigate.", "crop": [8, 558, 294, 290] }
+  ]
+}

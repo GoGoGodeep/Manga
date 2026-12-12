@@ -1,0 +1,28 @@
+{
+  "name": "mansu-studio",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "漫画搜索、翻译、配音与竖屏视频工作台",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "check": "node --check server/index.js && node --check public/app.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "multer": "^2.0.2",
+    "node-edge-tts": "^1.2.12",
+    "saxes": "^6.0.0",
+    "undici": "^6.21.3"
+  },
+  "optionalDependencies": {
+    "ffmpeg-static": "^5.2.0"
+  },
+  "devDependencies": {
+    "playwright": "^1.56.1"
+  }
+}
