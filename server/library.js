@@ -386,13 +386,22 @@ export function createLibraryStore({ dataDirectory }) {
 
   function addChapter(
     library,
-    { title = "", seriesTitle = "", chapterLabel = "", pages = [], source = "" } = {},
+    {
+      title = "",
+      seriesTitle = "",
+      chapterLabel = "",
+      pages = [],
+      source = "",
+      requireTranslation = true,
+      skipTranslated = false,
+    } = {},
     archivedPages,
   ) {
     const input = Array.isArray(pages) ? pages : [];
     const list = input.map(shelfPage).filter((page) => page.url);
     if (!list.length) return null;
-    if (!countTranslated(list)) return null;
+    // 导入流程允许先把未翻译的章节存柜；手动归档仍要求有译文。
+    if (requireTranslation && !countTranslated(list)) return null;
     const metaSeries = input.map((page) => String(page?.series || "").trim()).find(Boolean);
     const metaChapter = input.map((page) => String(page?.chapter || "").trim()).find(Boolean);
     const candidateTitle = cleanSpaces(title) || chapterTitleFromPages(input);
@@ -406,8 +415,10 @@ export function createLibraryStore({ dataDirectory }) {
       (parsed.chapterLabel ? "" : candidateTitle) ||
       "未命名作品";
     const resolvedLabel =
-      cleanSpaces(chapterLabel) ||
+      // 先取标题里解析出的「第10話」：Pixiv 等来源的 chapter 元数据是整条作品名，
+      // 直接当章节名会让柜里的章节列表既难读、也无法按话数排序。
       parsed.chapterLabel ||
+      cleanSpaces(chapterLabel) ||
       metaChapter ||
       (candidateTitle && titleKey(candidateTitle) !== titleKey(resolvedSeriesTitle) ? candidateTitle : "") ||
       "正文";
@@ -431,6 +442,15 @@ export function createLibraryStore({ dataDirectory }) {
 
     const key = chapterKeyOf(resolvedLabel);
     let chapter = series.chapters.find((item) => item.key === key);
+    // 重复导入同一章时不要再下载一遍覆盖译文：已有译文的章节直接跳过。
+    if (skipTranslated && chapter && chapter.translatedCount > 0)
+      return {
+        seriesId: series.id,
+        seriesTitle: series.title,
+        chapterId: chapter.id,
+        chapterLabel: chapter.label,
+        skipped: "translated",
+      };
     const created = !chapter;
     if (!chapter) {
       chapter = {
@@ -489,6 +509,8 @@ export function createLibraryStore({ dataDirectory }) {
     pages = [],
     source = "",
     includeArchivedPageIds = false,
+    requireTranslation = true,
+    skipTranslated = false,
   } = {}) {
     const list = Array.isArray(pages) ? pages : [];
     if (!list.length) return null;
@@ -496,6 +518,7 @@ export function createLibraryStore({ dataDirectory }) {
     const single = groups.length === 1;
     return update((library) => {
       const results = [];
+      const skipped = [];
       const archivedPages = includeArchivedPageIds ? [] : null;
       for (const group of groups) {
         // 多章任务中，没有作品/章节信息的页面无法判断归属，跳过以免生成「未命名作品」。
@@ -509,13 +532,29 @@ export function createLibraryStore({ dataDirectory }) {
             chapterLabel: group.chapterLabel || (single ? chapterLabel : ""),
             pages: group.pages,
             source,
+            requireTranslation,
+            skipTranslated,
           },
           archivedPages,
         );
+        if (result?.skipped) {
+          skipped.push({
+            seriesId: result.seriesId,
+            seriesTitle: result.seriesTitle,
+            chapterId: result.chapterId,
+            chapterLabel: result.chapterLabel,
+          });
+          continue;
+        }
         if (result) results.push(result);
       }
-      if (!results.length) return null;
+      // 全部跳过（重复导入已翻译的章节）时也要返回结果，便于前端提示。
+      if (!results.length) return skipped.length ? { count: 0, skippedCount: skipped.length, skipped } : null;
       const result = results.length === 1 ? results[0] : summarizeArchives(results);
+      if (skipped.length) {
+        result.skippedCount = skipped.length;
+        result.skipped = skipped;
+      }
       if (archivedPages) {
         // 不同分组可能归到同一个章节。只报告各章节最终保留的页面。
         result.archivedPageIds = [...new Set(archivedPages.flatMap(({ chapter, pages }) =>
@@ -591,11 +630,44 @@ export function registerLibraryRoutes(app, store) {
     }
   });
 
+  /**
+   * 一次读取多个章节的页面，按请求顺序拼接，并补写作品/章节元数据。
+   * 漫画柜勾选章节后用它把页面载入工作台。
+   */
+  app.post("/api/library/chapters", async (req, res, next) => {
+    try {
+      const requested = Array.isArray(req.body?.chapters) ? req.body.chapters : [];
+      if (!requested.length) return res.status(400).json({ error: "请选择要载入的章节。" });
+      const library = await store.load();
+      const pages = [];
+      const chapters = [];
+      for (const item of requested) {
+        const series = library.series.find((entry) => entry.id === String(item?.seriesId || ""));
+        const chapter = series?.chapters.find((entry) => entry.id === String(item?.chapterId || ""));
+        if (!series || !chapter?.pages.length) continue;
+        chapters.push({
+          seriesId: series.id,
+          seriesTitle: series.title,
+          chapterId: chapter.id,
+          label: chapter.label,
+          pageCount: chapter.pageCount,
+          translatedCount: chapter.translatedCount,
+        });
+        for (const page of chapter.pages)
+          pages.push({ ...page, imageUrl: page.url, series: series.title, chapter: chapter.label });
+      }
+      if (!pages.length) return res.status(400).json({ error: "所选章节没有可载入的页面。" });
+      res.json({ pages, chapters });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.post("/api/library/archive", async (req, res, next) => {
     try {
       const pages = Array.isArray(req.body?.pages) ? req.body.pages : [];
       if (!pages.length) return res.status(400).json({ error: "没有可归档的漫画页。" });
-      if (pages.length > 300) return res.status(400).json({ error: "单章最多归档 300 页。" });
+      // 归档不设页数/章节上限：导入与手动存入都按实际内容整章入库。
       const result = await store.archivePages({
         title: String(req.body?.title || "").slice(0, 200),
         seriesTitle: String(req.body?.seriesTitle || "").slice(0, 160),

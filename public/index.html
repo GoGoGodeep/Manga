@@ -144,6 +144,10 @@
                     src="/assets/demo-1.jpg"
                     alt="当前漫画分镜"
                   />
+                  <div
+                    class="comic-translation-layer"
+                    id="preview-translation-layer"
+                  ></div>
                   <div class="frame-shade"></div>
                   <div class="frame-top">
                     <span class="frame-story">东京初见</span
@@ -156,13 +160,6 @@
                     漫序 <span>STORY STUDIO</span>
                   </div>
                 </div>
-                <section class="translation-preview" id="translation-preview" aria-label="当前页面中文译文" hidden>
-                  <div class="translation-preview-heading">
-                    <strong>中文译文</strong>
-                    <button class="text-button" id="edit-translation" type="button">编辑</button>
-                  </div>
-                  <div id="translation-preview-text" class="translation-preview-text"></div>
-                </section>
                 <span class="stage-aspect" id="stage-aspect">9:16 · 720P</span>
                 <div class="empty-stage" id="empty-stage" hidden>
                   <span data-icon="image"></span>
@@ -415,7 +412,7 @@
               <input id="pixiv-cookie" type="password" autocomplete="off" placeholder="公开作品可留空" />
               <button class="button secondary" type="submit">查找系列作品</button>
             </form>
-            <p class="pixiv-help">Cookie 仅在当前页面使用。选择作品后按原页顺序导入。</p>
+            <p class="pixiv-help">Cookie 仅在当前页面使用。选择作品后按原页顺序导入，导入的作品会先存入漫画柜。</p>
             <div id="pixiv-results" aria-live="polite"></div>
           </details>
           <form class="search-form" id="search-form">
@@ -532,7 +529,7 @@
             <div>
               <div class="eyebrow">MANGA SHELF</div>
               <h1>漫画柜<span class="heading-dot">.</span></h1>
-              <p>译完的章节自动按作品归柜，随时回看、续译或载入工作台。</p>
+              <p>导入的章节先存进漫画柜，勾选要翻译的章节后即可开始翻译。</p>
             </div>
             <div class="library-actions">
               <label class="library-search">
@@ -556,7 +553,7 @@
             <span data-icon="books"></span>
             <h2>漫画柜还是空的</h2>
             <p>
-              翻译完成一个章节后，会自动归入对应作品。也可以在漫画翻译页点击「存入漫画柜」手动归档。
+              导入的章节会先存进漫画柜，勾选章节即可开始翻译；翻译完成的章节会自动归回对应作品。
             </p>
             <button class="button secondary" id="library-empty-translate" type="button">
               去翻译漫画
@@ -582,6 +579,25 @@
                 </div>
               </div>
             </header>
+            <div class="library-batch" id="library-batch" hidden>
+              <span class="library-batch-count" id="library-batch-count">已选 0 章</span>
+              <span class="chapter-selection-toggles">
+                <button type="button" class="text-button" id="library-select-untranslated">
+                  全选未翻译
+                </button>
+                <button type="button" class="text-button" id="library-select-none">
+                  清空
+                </button>
+              </span>
+              <button
+                type="button"
+                class="button primary"
+                id="library-translate-selected"
+                disabled
+              >
+                翻译所选章节
+              </button>
+            </div>
             <div class="library-chapters" id="library-chapters"></div>
             <p class="library-hint">
               删除只会移除漫画柜中的记录，已导出的图片文件与工作台项目不会被删除。
@@ -635,6 +651,29 @@
           <option value="local">本机 Qwen3-VL 4B</option>
           <option value="cloud">自定义视觉 API</option>
         </select>
+        <div class="vision-runtime" id="vision-runtime" data-state="idle">
+          <div class="vision-runtime-head">
+            <span class="vision-runtime-title">
+              <span class="vision-runtime-dot"></span>本机模型服务
+            </span>
+            <span class="vision-runtime-state" id="vision-runtime-state"
+              >检测中…</span
+            >
+          </div>
+          <div class="vision-runtime-actions">
+            <button type="button" class="button ghost" id="vision-start">
+              启动模型
+            </button>
+            <button
+              type="button"
+              class="button ghost"
+              id="vision-stop"
+              disabled
+            >
+              停止模型
+            </button>
+          </div>
+        </div>
         <label class="field-label" for="api-base">自定义服务 API 地址</label
         ><input
           id="api-base"
@@ -693,7 +732,7 @@
         </button>
       </div>
       <p class="chapter-hint" id="chapter-hint">
-        可勾选多个章节一次导入，页面按章节顺序拼接。
+        可勾选任意多个章节一次导入，章节会先存入漫画柜，再在柜里挑选要翻译的章节。
       </p>
       <div id="chapter-list" class="chapter-list"></div>
       <div class="chapter-selection" id="chapter-selection" hidden>
@@ -713,7 +752,7 @@
             id="chapter-import-selected"
             disabled
           >
-            导入所选章节
+            导入到漫画柜
           </button>
         </div>
       </div>
@@ -809,31 +848,41 @@
         </div>
       </form>
     </dialog>
-    <div class="task-toast" id="task-toast" hidden>
-      <div class="task-toast-top">
-        <span class="spinner"></span
-        ><strong id="task-toast-title">正在准备</strong
-        ><button
-          class="icon-button small"
-          id="show-active-job"
-          aria-label="查看任务"
+    <template id="job-progress-template">
+      <div class="task-toast">
+        <div class="task-toast-top">
+          <span class="spinner" aria-hidden="true"></span>
+          <strong class="task-toast-title"></strong>
+          <span class="task-toast-value" aria-hidden="true"></span>
+          <button class="icon-button small" type="button" aria-label="查看任务队列"></button>
+        </div>
+        <div class="task-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+          <span></span>
+        </div>
+        <span class="task-toast-message"></span>
+      </div>
+    </template>
+    <div class="status-stack" id="status-stack">
+      <div class="job-progress-list" id="job-progress-list" role="region" aria-label="制作任务进度"></div>
+      <section class="manga-import-progress" id="manga-import-progress" aria-live="polite" hidden>
+        <div class="manga-import-progress-heading">
+          <span data-icon="upload"></span><strong id="manga-import-progress-title">正在导入漫画</strong><span id="manga-import-progress-value">0%</span>
+        </div>
+        <p id="manga-import-progress-message">准备导入图片…</p>
+        <div
+          class="manga-import-progress-track"
+          id="manga-import-progress-track"
+          role="progressbar"
+          aria-label="漫画导入进度"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow="0"
         >
-          <span data-icon="arrow-up-right"></span>
-        </button>
-      </div>
-      <div class="task-progress"><span id="task-toast-progress"></span></div>
-      <span id="task-toast-message">正在创建任务…</span>
+          <span id="manga-import-progress-fill"></span>
+        </div>
+      </section>
+      <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
     </div>
-    <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
-    <section class="manga-import-progress" id="manga-import-progress" aria-live="polite" hidden>
-      <div class="manga-import-progress-heading">
-        <span data-icon="upload"></span><strong id="manga-import-progress-title">正在导入漫画</strong><span id="manga-import-progress-value">0%</span>
-      </div>
-      <p id="manga-import-progress-message">准备导入图片…</p>
-      <div class="manga-import-progress-track" id="manga-import-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-        <span id="manga-import-progress-fill"></span>
-      </div>
-    </section>
     <div class="drop-overlay" id="drop-overlay" hidden>
       <div>
         <span data-icon="upload"></span>

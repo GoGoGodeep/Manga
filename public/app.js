@@ -141,6 +141,7 @@ if (!["original", "translation", "narration"].includes(project.activeScript))
   project.activeScript = "narration";
 if (!["local", "cloud"].includes(project.translationModel)) project.translationModel = "";
 let apiStatus = { configured: false, ffmpeg: false };
+let shelfImportWarned = false;
 let apiSettings = {
   baseUrl: "https://api.openai.com/v1",
   visionModel: "gpt-4.1-mini",
@@ -156,6 +157,7 @@ let currentChapterManga = null;
 let activeJobs = readStored(JOBS_KEY, []);
 if (!Array.isArray(activeJobs)) activeJobs = [];
 let jobPolls = new Set();
+const jobProgressCards = new Map();
 let activeAudio = null;
 let auditionUrl = "";
 let playbackTimer = null;
@@ -202,17 +204,19 @@ async function api(path, options = {}) {
     );
   return payload;
 }
-function persistProject() {
+function persistProject(immediate = false) {
   clearTimeout(saveTimer);
-  $("#save-text").textContent = "保存中";
-  saveTimer = setTimeout(() => {
+  const save = () => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(project));
       $("#save-text").textContent = "已保存";
     } catch {
       $("#save-text").textContent = "储存空间已满";
     }
-  }, 180);
+  };
+  if (immediate) return save();
+  $("#save-text").textContent = "保存中";
+  saveTimer = setTimeout(save, 180);
 }
 function persistJobs() {
   try {
@@ -245,7 +249,8 @@ function updateImportProgress(message, percent = null, title = "正在导入漫�
   $("#manga-import-progress-message").textContent = message;
   $("#manga-import-progress-value").textContent = value == null ? "" : `${value}%`;
   track.classList.toggle("indeterminate", value == null);
-  track.setAttribute("aria-valuenow", String(value ?? 0));
+  if (value == null) track.removeAttribute("aria-valuenow");
+  else track.setAttribute("aria-valuenow", String(value));
   $("#manga-import-progress-fill").style.width = `${value ?? 0}%`;
 }
 function finishImportProgress(message, failed = false) {
@@ -321,6 +326,7 @@ function switchView(view) {
   $$(".view").forEach((section) => {
     section.hidden = section.id !== "view-" + view;
   });
+  $("#job-progress-list").hidden = view === "jobs";
   if (view === "jobs") renderJobs();
   if (view === "search" && dailyLoadedDate !== shanghaiDate()) loadDailyManga();
   if (view === "translation") renderTranslationView();
@@ -329,7 +335,7 @@ function switchView(view) {
 function shanghaiDate() {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
 }
-function renderPageList() {
+function renderPageList(updateTranslationEditor = true) {
   $("#page-list").innerHTML = project.pages
     .map((page, index) => {
       const status = page.audioUrl
@@ -379,10 +385,16 @@ function renderPageList() {
   $("#empty-stage").hidden = project.pages.length > 0;
   $("#video-frame").hidden = project.pages.length === 0;
   updatePreview();
-  renderTranslationView();
+  renderTranslationView(updateTranslationEditor);
 }
 function translationBlocks(page) {
   return Array.isArray(page?.textBlocks) ? page.textBlocks : [];
+}
+/** 页面是否已有译文，口径与服务端、漫画柜一致；翻译失败的页面不算。 */
+function pageHasTranslation(page) {
+  if (!page || page.translationError) return false;
+  if (String(page.translation || "").trim()) return true;
+  return translationBlocks(page).some((block) => block.translation?.trim());
 }
 const MAX_TRANSLATION_BOX_AREA = 700_000;
 function translationBox(block) {
@@ -444,14 +456,14 @@ const translationMeasure = document.createElement("canvas").getContext("2d");
 const inkRegionCache = new Map();
 
 /** 在给定框内挑选能完整容纳译文的最大字号。 */
-function fitTranslationText(text, boxWidth, boxHeight, maxFontSize = 96) {
+function fitTranslationText(text, boxWidth, boxHeight, maxFontSize = 96, minFontSize = 6) {
   const value = String(text || "").trim();
   if (!value || !(boxWidth > 0) || !(boxHeight > 0)) return { fontSize: 0, lines: [] };
   const limitWidth = boxWidth * 0.96;
   const limitHeight = boxHeight * 0.98;
-  let fontSize = Math.min(maxFontSize, Math.max(6, Math.min(boxWidth, boxHeight) * 0.68));
+  let fontSize = Math.min(maxFontSize, Math.max(minFontSize, Math.min(boxWidth, boxHeight) * 0.68));
   let lines = [];
-  while (fontSize >= 6) {
+  while (fontSize >= minFontSize) {
     translationMeasure.font = `700 ${fontSize}px ${translationFontFamily}`;
     lines = wrapTranslationText(translationMeasure, value, limitWidth);
     const widest = lines.reduce((max, line) => Math.max(max, translationMeasure.measureText(line).width), 0);
@@ -459,7 +471,22 @@ function fitTranslationText(text, boxWidth, boxHeight, maxFontSize = 96) {
     if (widest <= limitWidth && needed <= limitHeight) break;
     fontSize -= fontSize > 18 ? Math.max(1, fontSize * 0.07) : 0.5;
   }
-  return { fontSize: Math.max(6, fontSize), lines };
+  return { fontSize: Math.max(minFontSize, fontSize), lines };
+}
+
+/* 译文排版统一在「页面宽度 = 1000 单位」的归一化空间里计算：字号和换行只由原文位置框决定，
+   不随屏幕上的显示尺寸变化，漫画柜阅读器、漫画翻译页与工作台预览因此显示一致。 */
+const TRANSLATION_PAGE_UNITS = 1000;
+const TRANSLATION_MAX_FONT_UNITS = 70; // 字号上限 = 页面宽度的 7%
+const TRANSLATION_MIN_FONT_UNITS = 13;
+function fitTranslationInPage(text, box, pageHeightRatio) {
+  return fitTranslationText(
+    text,
+    box.width,
+    box.height * pageHeightRatio,
+    TRANSLATION_MAX_FONT_UNITS,
+    TRANSLATION_MIN_FONT_UNITS,
+  );
 }
 
 function dilateMask(source, width, height, radius) {
@@ -780,17 +807,20 @@ async function downloadTranslatedPage() {
   const context = canvas.getContext("2d");
   try {
     context.drawImage(image, 0, 0);
+    const pageHeightRatio = canvas.height / canvas.width;
     for (const block of layout) {
       const x = (block.x / 1000) * canvas.width;
       const y = (block.y / 1000) * canvas.height;
       const width = (block.width / 1000) * canvas.width;
       const height = (block.height / 1000) * canvas.height;
-      const fitted = fitTranslationText(block.translation, width, height, 240);
+      // 与页面上的译文层用同一套归一化排版，导出的图片和预览看起来一致。
+      const fitted = fitTranslationInPage(block.translation, block, pageHeightRatio);
+      const fontSize = (fitted.fontSize / TRANSLATION_PAGE_UNITS) * canvas.width;
       context.fillStyle = "#fffdf7";
       context.fillRect(x, y, width, height);
       if (!fitted.lines.length) continue;
-      const lineHeight = fitted.fontSize * 1.22;
-      context.font = `700 ${fitted.fontSize}px ${translationFontFamily}`;
+      const lineHeight = fontSize * 1.22;
+      context.font = `700 ${fontSize}px ${translationFontFamily}`;
       context.fillStyle = "#232323";
       context.textAlign = "center";
       context.textBaseline = "middle";
@@ -813,6 +843,21 @@ async function downloadTranslatedPage() {
   }
 }
 let translationOverlayToken = 0;
+/** 译文覆盖层标记：漫画柜阅读器、漫画翻译页与工作台预览共用，保证各处显示一致。 */
+function translationOverlayMarkup(layout, width, height, fallbackText = "") {
+  if (!layout.length)
+    return fallbackText
+      ? `<p class="translation-fallback">${escapeHTML(fallbackText)}</p>`
+      : "";
+  const pageHeightRatio = width > 0 ? height / width : 1;
+  const scale = width / TRANSLATION_PAGE_UNITS;
+  return layout
+    .map((block) => {
+      const fitted = fitTranslationInPage(block.translation, block, pageHeightRatio);
+      return `<div class="translated-block" style="left:${block.x / 10}%;top:${block.y / 10}%;width:${block.width / 10}%;height:${block.height / 10}%;font-size:${(fitted.fontSize * scale).toFixed(2)}px" aria-label="译文：${escapeHTML(block.translation)}"><span>${escapeHTML(fitted.lines.join("\n"))}</span></div>`;
+    })
+    .join("");
+}
 async function renderTranslationOverlay(page) {
   const canvas = $("#translation-canvas");
   const layer = $("#comic-translation-layer");
@@ -823,23 +868,17 @@ async function renderTranslationOverlay(page) {
   const canvasWidth = canvas.clientWidth;
   const canvasHeight = canvas.clientHeight;
   if (!canvasWidth || !canvasHeight) return;
-  layer.innerHTML = layout
-    .map((block) => {
-      const boxWidth = (block.width / 1000) * canvasWidth;
-      const boxHeight = (block.height / 1000) * canvasHeight;
-      const fitted = fitTranslationText(block.translation, boxWidth, boxHeight, 30);
-      return `<div class="translated-block" style="left:${block.x / 10}%;top:${block.y / 10}%;width:${block.width / 10}%;height:${block.height / 10}%;font-size:${fitted.fontSize.toFixed(2)}px" aria-label="译文：${escapeHTML(block.translation)}"><span>${escapeHTML(fitted.lines.join("\n"))}</span></div>`;
-    })
-    .join("");
+  layer.innerHTML = translationOverlayMarkup(layout, canvasWidth, canvasHeight);
 }
-function renderTranslationView() {
+function renderTranslationView(updateEditor = true) {
   const list = $("#translation-page-list");
   if (!list) return;
   const page = currentPage();
   list.innerHTML = project.pages.map((item, index) => {
-    const translated = Boolean(item.translation || translationBlocks(item).length);
-    const failed = Boolean(item.translationError) && !translated;
-    const state = failed ? "翻译失败" : translated ? "已翻译" : "待翻译";
+    const hasText = Boolean(item.translation || translationBlocks(item).length);
+    const translated = hasText || item.translationComplete;
+    const failed = Boolean(item.translationError);
+    const state = failed ? "翻译失败" : hasText ? "已翻译" : translated ? "已识别" : "待翻译";
     const badge = failed
       ? `<span class="translation-page-check failed">${icon("xcircle")}</span>`
       : translated
@@ -860,28 +899,7 @@ function renderTranslationView() {
   $("#translate-comic").disabled = project.pages.length === 0;
   $("#download-translated-page").disabled = !page || !positionedTranslationBlocks(page).some((block) => block.translation?.trim());
   $("#translation-add-page").disabled = false;
-  const runningJob = activeJobs.find((job) => job.projectId === project.projectId && job.type === "translate" && isRunning(job));
-  $("#translate-page").disabled = !page || Boolean(runningJob);
-  const latestTranslationJob = activeJobs.find((job) => job.projectId === project.projectId && job.type === "translate");
-  const translatedPages = project.pages.filter((item) => item.translation || translationBlocks(item).length);
-  const failedPages = project.pages.filter((item) => item.translationError);
-  const completedPages = translatedPages.length;
-  let translationStatus = `已翻译 ${completedPages} / ${project.pages.length} 页`;
-  if (!project.pages.length) translationStatus = "导入漫画后即可开始翻译";
-  if (failedPages.length)
-    translationStatus = `已翻译 ${completedPages} / ${project.pages.length} 页，${failedPages.length} 页失败（${failedPages.map((item) => item.name || "未命名页").slice(0, 3).join("、")}${failedPages.length > 3 ? " 等" : ""}）`;
-  if (latestTranslationJob?.status === "failed")
-    translationStatus = `翻译未完成：${latestTranslationJob.error || latestTranslationJob.message || "任务失败"}。可在任务队列重新开始。`;
-  if (latestTranslationJob?.status === "cancelled")
-    translationStatus = "翻译已取消，可重新开始翻译整篇漫画。";
-  if (runningJob)
-    translationStatus = `${runningJob.message || "正在翻译…"} ${runningJob.progress || 0}%`;
-  $("#translation-status-text").textContent = translationStatus;
-  const retryButton = $("#translation-retry-failed");
-  if (retryButton) {
-    retryButton.hidden = !failedPages.length || Boolean(runningJob);
-    retryButton.dataset.pages = failedPages.map((item) => item.id).join(",");
-  }
+  renderTranslationStatus();
   $("#translation-current-progress").textContent = page
     ? `第 ${project.pages.findIndex((item) => item.id === page.id) + 1} / ${project.pages.length} 页`
     : "";
@@ -900,19 +918,39 @@ function renderTranslationView() {
   const imageUrl = safeUrl(page.url || page.imageUrl);
   if (image.dataset.url !== imageUrl) {
     image.dataset.url = imageUrl;
-    image.onload = () => {
-      if (currentPage()?.id === page.id) renderTranslationOverlay(page);
-    };
+    image.onload = () => renderTranslationOverlay(currentPage());
     image.src = imageUrl;
   }
   image.alt = page.name || "当前漫画页";
+  if (!updateEditor) return;
   const blocks = translationBlocks(page);
   const fallback = blocks.length ? "" : (page.original || page.translation)
     ? `<article class="translation-text-card"><label>整页文本</label><div class="translation-original-text">${escapeHTML(page.original || "原文位置尚未识别")}</div><textarea data-translation-fallback aria-label="整页译文">${escapeHTML(page.translation || "")}</textarea><small>此页缺少字幕位置，请重新翻译以生成贴合原文位置的译文。</small></article>`
-    : '<p class="translation-no-text">尚未识别文字。点击「翻译整篇漫画」开始识别。</p>';
+    : `<p class="translation-no-text">${page.translationError ? "本页翻译失败。" : page.translationComplete ? "本页没有可翻译的文字。" : "尚未识别文字。点击「翻译整篇漫画」开始识别。"}</p>`;
   $("#translation-block-list").innerHTML = blocks.map((block, index) => `<article class="translation-text-card"><label>文字 ${String(index + 1).padStart(2, "0")}</label><div class="translation-original-text">${escapeHTML(block.original || "")}</div><textarea data-translation-index="${index}" aria-label="第 ${index + 1} 段译文">${escapeHTML(block.translation || "")}</textarea></article>`).join("") || fallback;
   $("#translation-block-count").textContent = `${blocks.length || (fallback ? 1 : 0)} 段文字`;
   renderTranslationOverlay(page);
+}
+function renderTranslationStatus() {
+  const runningJob = activeJobs.find((job) => job.projectId === project.projectId && job.type === "translate" && isRunning(job));
+  $("#translate-page").disabled = !currentPage() || Boolean(runningJob);
+  const latestTranslationJob = activeJobs.find((job) => job.projectId === project.projectId && job.type === "translate");
+  const completedPages = project.pages.filter((item) => item.translationComplete || item.translation || translationBlocks(item).length).length;
+  const failedPages = project.pages.filter((item) => item.translationError);
+  let translationStatus = `已翻译 ${completedPages} / ${project.pages.length} 页`;
+  if (!project.pages.length) translationStatus = "导入漫画后即可开始翻译";
+  if (failedPages.length)
+    translationStatus += `，${failedPages.length} 页失败（${failedPages.map((item) => item.name || "未命名页").slice(0, 3).join("、")}${failedPages.length > 3 ? " 等" : ""}）`;
+  if (latestTranslationJob?.status === "failed")
+    translationStatus = `翻译未完成：${latestTranslationJob.error || latestTranslationJob.message || "任务失败"}。可在任务队列重新开始。`;
+  if (latestTranslationJob?.status === "cancelled")
+    translationStatus = "翻译已取消，可重新开始翻译整篇漫画。";
+  if (runningJob)
+    translationStatus = `${runningJob.message || "正在翻译…"} ${runningJob.progress || 0}%`;
+  $("#translation-status-text").textContent = translationStatus;
+  const retryButton = $("#translation-retry-failed");
+  retryButton.hidden = !failedPages.length || Boolean(runningJob);
+  retryButton.dataset.pages = failedPages.map((item) => item.id).join(",");
 }
 /** 从项目中删除一页漫画（含该页译文）。 */
 async function deleteTranslationPage(pageId) {
@@ -942,9 +980,14 @@ let libraryLoaded = false;
 let libraryLoading = false;
 let libraryQuery = "";
 let libraryOpenSeries = "";
+let librarySelected = new Set();
 let readerChapter = null;
 let readerIndex = 0;
 let readerToken = 0;
+
+// 单次翻译任务的服务端上限是 300 页；批目标 240 页，优先在章节边界切分。
+const TRANSLATE_BATCH_TARGET = 240;
+const TRANSLATE_BATCH_LIMIT = 300;
 
 function updateLibraryBadge() {
   const badge = $("#library-count");
@@ -1046,8 +1089,14 @@ function renderLibrary() {
   if (libraryData.series.length && !visible.length)
     grid.innerHTML = `<p class="library-no-match">没有匹配「${escapeHTML(libraryQuery)}」的作品或章节。</p>`;
 }
+function libraryChapterKey(seriesId, chapterId) {
+  return `${seriesId}:${chapterId}`;
+}
 function renderLibraryDetail(series) {
   const chapters = Array.isArray(series.chapters) ? series.chapters : [];
+  // 作品被删除或章节消失时清掉失效的勾选。
+  const validKeys = new Set(chapters.map((chapter) => libraryChapterKey(series.id, chapter.id)));
+  librarySelected = new Set([...librarySelected].filter((key) => validKeys.has(key)));
   $("#library-detail-title").textContent = series.title;
   $("#library-detail-meta").textContent = `${chapters.length} 个章节 · ${series.pageCount} 页 · 已译 ${series.translatedCount} 页 · 最近更新 ${shelfDate(series.updatedAt)}`;
   $("#library-detail-cover").innerHTML = shelfCoverMarkup(series.cover || chapters[0]?.cover, series.title);
@@ -1060,7 +1109,11 @@ function renderLibraryDetail(series) {
             : chapter.translatedCount
               ? `<span class="shelf-state partial">已译 ${chapter.translatedCount} / ${chapter.pageCount} 页</span>`
               : `<span class="shelf-state">未翻译</span>`;
-          return `<article class="shelf-chapter">
+          const checked = librarySelected.has(libraryChapterKey(series.id, chapter.id));
+          return `<article class="shelf-chapter${checked ? " selected" : ""}">
+            <label class="shelf-chapter-check" title="勾选后可批量翻译">
+              <input type="checkbox" class="shelf-check" data-series="${escapeHTML(series.id)}" data-chapter="${escapeHTML(chapter.id)}" data-pages="${Number(chapter.pageCount) || 0}" data-translated="${Number(chapter.translatedCount) || 0}" aria-label="选择 ${escapeHTML(chapter.label)}"${checked ? " checked" : ""}>
+            </label>
             <button class="shelf-chapter-main" type="button" data-read-chapter="${escapeHTML(chapter.id)}" data-series="${escapeHTML(series.id)}" aria-label="阅读 ${escapeHTML(chapter.label)}">
               <span class="shelf-chapter-cover">${shelfCoverMarkup(chapter.cover, chapter.label)}</span>
               <span class="shelf-chapter-text">
@@ -1076,13 +1129,129 @@ function renderLibraryDetail(series) {
         })
         .join("")
     : '<p class="library-no-match">这部作品还没有章节。</p>';
+  updateLibrarySelection();
+}
+/** 同步漫画柜章节勾选状态与批量翻译工具条。 */
+function updateLibrarySelection() {
+  const boxes = $$("#library-chapters .shelf-check");
+  const checked = boxes.filter((box) => box.checked);
+  const pages = checked.reduce(
+    (sum, box) => sum + (Number(box.dataset.pages) || 0),
+    0,
+  );
+  $("#library-batch").hidden = boxes.length === 0;
+  $("#library-batch-count").textContent = checked.length
+    ? `已选 ${checked.length} 章 · ${pages} 页`
+    : `共 ${boxes.length} 章，勾选章节后即可翻译`;
+  $("#library-translate-selected").disabled = !checked.length;
+  $$("#library-chapters .shelf-chapter").forEach((row) => {
+    row.classList.toggle("selected", Boolean(row.querySelector(".shelf-check")?.checked));
+  });
+}
+/** 勾选所有还没有译文的章节（全部已译完时等于清空）。 */
+function selectUntranslatedLibraryChapters() {
+  librarySelected = new Set();
+  $$("#library-chapters .shelf-check").forEach((box) => {
+    const complete = Number(box.dataset.translated) >= Number(box.dataset.pages);
+    box.checked = !complete;
+    if (box.checked) librarySelected.add(libraryChapterKey(box.dataset.series, box.dataset.chapter));
+  });
+  updateLibrarySelection();
+}
+function clearLibrarySelection() {
+  librarySelected = new Set();
+  $$("#library-chapters .shelf-check").forEach((box) => {
+    box.checked = false;
+  });
+  updateLibrarySelection();
+}
+/** 把页面按章节边界切成不超过服务端上限的批次。 */
+function splitTranslationBatches(pages) {
+  const batches = [];
+  let current = [];
+  let chapterKeys = new Set();
+  for (const page of pages) {
+    const key = `${page.series || ""}\u0000${page.chapter || ""}`;
+    const startsChapter = current.length > 0 && !chapterKeys.has(key);
+    if (
+      current.length >= TRANSLATE_BATCH_TARGET &&
+      (startsChapter || current.length >= TRANSLATE_BATCH_LIMIT)
+    ) {
+      batches.push(current);
+      current = [];
+      chapterKeys = new Set();
+    }
+    current.push(page);
+    chapterKeys.add(key);
+  }
+  if (current.length) batches.push(current);
+  return batches;
+}
+/** 漫画柜勾选章节 → 载入工作台并按批翻译。 */
+async function translateSelectedChapters() {
+  const series = libraryData.series.find((item) => item.id === libraryOpenSeries);
+  if (!series) return showError("请先打开一部作品。");
+  const chapters = (series.chapters || []).filter((chapter) =>
+    librarySelected.has(libraryChapterKey(series.id, chapter.id)),
+  );
+  if (!chapters.length) return toast("请先勾选要翻译的章节。");
+  if (!translationModelAvailable(project.translationModel)) {
+    const provider = project.translationModel;
+    if (provider === "local") return showError("本机视觉模型未安装，请选择可用的翻译模型。");
+    populateSettingsDialog();
+    openDialog($("#settings-dialog"));
+    return showError("请先连接视觉模型，以自动识别、翻译漫画。");
+  }
+  if (importBusy || requestBusy) return showError("有任务正在进行，请稍候再开始翻译。");
+  let pages;
+  try {
+    const data = await api("/api/library/chapters", {
+      method: "POST",
+      body: JSON.stringify({
+        chapters: chapters.map((chapter) => ({ seriesId: series.id, chapterId: chapter.id })),
+      }),
+    });
+    pages = (Array.isArray(data.pages) ? data.pages : []).map((page) => ({
+      ...page,
+      series: page.series || series.title,
+      chapter: page.chapter || "",
+    }));
+  } catch (error) {
+    return showError(error);
+  }
+  if (!pages.length) return showError("所选章节没有可载入的页面。");
+  const batches = splitTranslationBatches(pages);
+  const confirmed = await askConfirm({
+    title: `翻译所选 ${chapters.length} 章？`,
+    message: `《${series.title}》的 ${chapters.length} 章共 ${pages.length} 页会载入工作台并开始翻译，当前工作台的 ${project.pages.length} 页分镜会被替换。${batches.length > 1 ? `\n\n共 ${pages.length} 页，将按 ${batches.length} 批依次翻译（每批不超过 ${TRANSLATE_BATCH_LIMIT} 页）。` : ""}译文完成后会自动归回本作品的对应章节。`,
+    okText: "开始翻译",
+    danger: false,
+  });
+  if (!confirmed) return;
+  try {
+    stopPlayback();
+    project.pages = pages;
+    project.title = series.title;
+    project.selected = project.pages[0]?.id || "";
+    project.isSample = false;
+    persistProject(true);
+    refreshProjectUI();
+    switchView("translation");
+    await startJob("translate", project.pages);
+    // 已在翻译中的章节不再保持勾选，避免重复提交。
+    librarySelected = new Set();
+  } catch (error) {
+    showError(error);
+  }
 }
 function openLibrarySeries(seriesId) {
+  if (seriesId !== libraryOpenSeries) librarySelected = new Set();
   libraryOpenSeries = seriesId;
   renderLibrary();
 }
 function closeLibraryDetail() {
   libraryOpenSeries = "";
+  librarySelected = new Set();
   renderLibrary();
 }
 async function openReader(seriesId, chapterId) {
@@ -1148,16 +1317,12 @@ async function renderReaderOverlay(page) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
   if (!width || !height) return;
-  layer.innerHTML = layout.length
-    ? layout
-        .map((block) => {
-          const boxWidth = (block.width / 1000) * width;
-          const boxHeight = (block.height / 1000) * height;
-          const fitted = fitTranslationText(block.translation, boxWidth, boxHeight, 32);
-          return `<div class="translated-block" style="left:${block.x / 10}%;top:${block.y / 10}%;width:${block.width / 10}%;height:${block.height / 10}%;font-size:${fitted.fontSize.toFixed(2)}px" aria-label="译文：${escapeHTML(block.translation)}"><span>${escapeHTML(fitted.lines.join("\n"))}</span></div>`;
-        })
-        .join("")
-    : `<p class="reader-no-translation">${escapeHTML(page.translation || "这一页还没有译文。")}</p>`;
+  layer.innerHTML = translationOverlayMarkup(
+    layout,
+    width,
+    height,
+    page.translation || "这一页还没有译文。",
+  );
 }
 function closeReader() {
   readerToken += 1;
@@ -1315,14 +1480,47 @@ async function submitRename(event) {
     submit.disabled = false;
   }
 }
+let previewOverlayToken = 0;
+/** 工作台「中文译文」：和漫画柜阅读器一样，把译文按原文位置覆盖在页面上。 */
+async function renderPreviewTranslationOverlay(page) {
+  const frame = $("#video-frame");
+  const image = $("#preview-image");
+  const layer = $("#preview-translation-layer");
+  if (!frame || !image || !layer) return;
+  const token = (previewOverlayToken += 1);
+  const mode = $('#preview-mode .active')?.dataset.mode || "caption";
+  if (mode !== "translation" || !page || !image.complete || !image.naturalWidth) {
+    layer.replaceChildren();
+    return;
+  }
+  const layout = await translationLayout(page, image);
+  if (token !== previewOverlayToken) return;
+  // 图片铺满画面容器，按 contain 居中显示；译文层要对齐到图片实际显示的区域。
+  const box = image.getBoundingClientRect();
+  const frameWidth = box.width;
+  const frameHeight = box.height;
+  if (!frameWidth || !frameHeight) return;
+  const scale = Math.min(frameWidth / image.naturalWidth, frameHeight / image.naturalHeight);
+  const width = image.naturalWidth * scale;
+  const height = image.naturalHeight * scale;
+  layer.style.left = (frameWidth - width) / 2 + "px";
+  layer.style.top = (frameHeight - height) / 2 + "px";
+  layer.style.width = width + "px";
+  layer.style.height = height + "px";
+  // 字号与换行按归一化页面计算，显示尺寸只做等比缩放，与漫画柜阅读器完全一致。
+  layer.innerHTML = translationOverlayMarkup(
+    layout,
+    width,
+    height,
+    page.translation || "这一页还没有译文。",
+  );
+}
 function updatePreview() {
   const page = currentPage();
   const frame = $("#video-frame");
   const mode = $('#preview-mode .active')?.dataset.mode || "caption";
-  const showTranslation = mode === "translation" && Boolean(page);
   frame.classList.toggle("original", mode !== "caption");
-  $("#stage").classList.toggle("translation-mode", showTranslation);
-  $("#translation-preview").hidden = !showTranslation;
+  frame.classList.toggle("translated", mode === "translation");
   frame.classList.toggle("hide-captions", !project.subtitles);
   frame.style.aspectRatio = (project.ratio || "9:16").replace(":", " / ");
   $("#stage-aspect").textContent =
@@ -1338,16 +1536,21 @@ function updatePreview() {
   if (!page) {
     $("#script-editor").value = "";
     $("#frame-subtitle").textContent = "";
-    $("#translation-preview-text").textContent = "";
     $("#play-time").innerHTML = "00:00 <span>/ 00:00</span>";
     $("#script-characters").textContent = "0 字";
+    void renderPreviewTranslationOverlay(null);
     return;
   }
-  $("#preview-image").src = safeUrl(page.url);
-  $("#preview-image").alt = page.name || "当前漫画分镜";
-  const translatedText = String(page.translation || "").trim();
-  $("#translation-preview-text").textContent = translatedText || "当前页还没有译文。前往漫画翻译，开始翻译整篇漫画。";
-  $("#translation-preview-text").classList.toggle("empty", !translatedText);
+  const image = $("#preview-image");
+  const imageUrl = safeUrl(page.url);
+  if (image.dataset.url !== imageUrl) {
+    image.dataset.url = imageUrl;
+    // 换页后先清掉旧译文，等新画面加载完成再按新画面排版。
+    previewOverlayToken += 1;
+    $("#preview-translation-layer").replaceChildren();
+  }
+  image.src = imageUrl;
+  image.alt = page.name || "当前漫画分镜";
   $("#frame-subtitle").textContent = page.narration || page.translation || "";
   $("#script-editor").value = page[project.activeScript] || "";
   $("#script-editor").placeholder =
@@ -1377,6 +1580,7 @@ function updatePreview() {
         String(card.dataset.pageId === page.id),
       );
     });
+  void renderPreviewTranslationOverlay(page);
 }
 function refreshProjectUI() {
   $("#project-title").value = project.title || "未命名故事";
@@ -1641,12 +1845,27 @@ function updateChapterSelection() {
   $("#chapter-selection").hidden = boxes.length === 0;
   $("#chapter-selection-count").textContent = checked.length
     ? `已选 ${checked.length} 章${pages ? ` · 约 ${pages} 页` : ""}`
-    : `共 ${boxes.length} 章，可勾选多章一次导入`;
+    : `共 ${boxes.length} 章，可勾选任意多章一次导入`;
   $("#chapter-select-all").textContent =
     boxes.length && checked.length === boxes.length ? "取消全选" : "全选";
   $("#chapter-import-selected").disabled = !checked.length || importBusy;
 }
-/** 批量导入所选章节，页面按所选顺序拼接。 */
+/** 导入完成后统一落到漫画柜，由用户在柜里挑选要翻译的章节。 */
+async function openImportedShelf(shelf, pages = []) {
+  if (!shelf) {
+    // 旧版服务不返回归档结果：退回旧行为，避免导入结果没有落点。
+    if (pages.length) importPages(pages);
+    toast("本地服务是旧版本，已按旧方式导入工作台；重启 start.bat 后才支持先存漫画柜。", "error");
+    return;
+  }
+  await loadLibrary(true);
+  switchView("library");
+  if (shelf.seriesId) {
+    librarySelected = new Set();
+    openLibrarySeries(shelf.seriesId);
+  }
+}
+/** 批量导入所选章节：页面先按作品存入漫画柜。 */
 async function importSelectedChapters() {
   const selected = $$("#chapter-list .chapter-check:checked").map((box) => ({
     id: box.dataset.chapterId,
@@ -1667,18 +1886,28 @@ async function importSelectedChapters() {
       method: "POST",
       body: JSON.stringify({ chapters: selected, progressId }),
     });
-    importPages(data.pages);
+    const shelf = data.shelf;
+    const skipped = Number(shelf?.skippedCount) || 0;
     closeDialog($("#chapters-dialog"));
     finishImportProgress(
-      `已导入 ${data.chapters || selected.length} 个章节，共 ${data.pages.length} 页。`,
+      shelf
+        ? `已把 ${data.chapters || selected.length} 个章节存进漫画柜，共 ${data.pages.length} 页。`
+        : `已导入 ${data.chapters || selected.length} 个章节，共 ${data.pages.length} 页。`,
     );
+    await openImportedShelf(shelf, data.pages);
+    if (shelf)
+      toast(
+        skipped
+          ? `已存入漫画柜，其中 ${skipped} 章已有译文，未重复下载。可在漫画柜勾选章节开始翻译。`
+          : "已存入漫画柜，勾选章节即可开始翻译。",
+      );
   } catch (error) {
     finishImportProgress(error.message, true);
     showError(error);
   } finally {
     stopMonitoring();
     importBusy = false;
-    button.textContent = "导入所选章节";
+    button.textContent = "导入到漫画柜";
     updateChapterSelection();
   }
 }
@@ -1797,7 +2026,12 @@ async function chooseManga(manga) {
   await loadChapters(true);
 }
 function updateEngineStatus() {
-  const ready = apiStatus.visionConfigured && apiStatus.ffmpeg;
+  // 本机模型需在看板上单独启动；已安装但未运行时给出明确提示。
+  const localIdle =
+    apiSettings.visionProvider === "local" &&
+    apiStatus.localVisionInstalled === true &&
+    apiStatus.localVisionRunning === false;
+  const ready = apiStatus.visionConfigured && apiStatus.ffmpeg && !localIdle;
   $("#engine-dot").style.background = ready
     ? "#91ac6c"
     : apiStatus.ffmpeg
@@ -1805,9 +2039,11 @@ function updateEngineStatus() {
       : "#d39165";
   $("#engine-status").textContent = !apiStatus.ffmpeg
     ? "视频引擎未就绪"
-    : apiStatus.visionConfigured
-      ? "AI 制作引擎已连接"
-      : "视频引擎就绪 · 待配置视觉模型";
+    : localIdle
+      ? "本机模型未启动 · 可在设置中启动"
+      : apiStatus.visionConfigured
+        ? "AI 制作引擎已连接"
+        : "视频引擎就绪 · 待配置视觉模型";
   $("#voice-engine-tag").textContent = "在线配音";
 }
 function translationModelAvailable(provider) {
@@ -1846,6 +2082,11 @@ async function checkStatus() {
     };
     updateEngineStatus();
     updateTranslationModels();
+    // 旧版服务（未重启）不返回 shelfImport：提前说明，避免导入后漫画柜为空。
+    if (!status.shelfImport && !shelfImportWarned) {
+      shelfImportWarned = true;
+      toast("本地服务是旧版本：导入的章节不会进入漫画柜。请重启 start.bat 后刷新页面。", "error");
+    }
   } catch {
     $("#engine-dot").style.background = "#d39b64";
     $("#engine-status").textContent = "本地服务未连接";
@@ -1868,6 +2109,74 @@ function populateSettingsDialog() {
       ? "FFmpeg 已就绪。可使用示例解说和在线音色导出视频。"
       : "视觉识别需要 AI API Key，视频合成需要 FFmpeg。";
   $("#settings-error").hidden = true;
+  const runtimeState = !apiStatus.localVisionInstalled
+    ? "missing"
+    : apiStatus.localVisionRunning
+      ? "running"
+      : "idle";
+  renderVisionRuntime(runtimeState);
+  void refreshVisionRuntime();
+}
+/** 渲染本机模型服务状态与按钮可用性。 */
+function renderVisionRuntime(state, detail) {
+  const box = $("#vision-runtime");
+  const start = $("#vision-start");
+  const stop = $("#vision-stop");
+  const installed = apiStatus.localVisionInstalled === true;
+  const busy = state === "starting" || state === "stopping";
+  box.dataset.state = state;
+  start.disabled = busy || !installed || state === "running";
+  stop.disabled = busy || !installed || state !== "running";
+  const labels = {
+    running: "运行中",
+    idle: "未启动",
+    starting: "启动中…",
+    stopping: "停止中…",
+    error: "状态未知",
+    missing: "未安装",
+  };
+  $("#vision-runtime-state").textContent =
+    detail || labels[state] || labels.idle;
+}
+/** 向服务端查询本机模型的实际运行状态。 */
+async function refreshVisionRuntime() {
+  try {
+    const state = await api("/api/vision");
+    apiStatus = {
+      ...apiStatus,
+      localVisionInstalled: state.installed,
+      localVisionRunning: state.running,
+    };
+    renderVisionRuntime(
+      state.installed ? (state.running ? "running" : "idle") : "missing",
+    );
+    updateEngineStatus();
+  } catch {
+    renderVisionRuntime("error", "无法读取模型状态");
+  }
+}
+/** 启动或停止本机模型；操作期间按钮置灰并显示过渡状态。 */
+async function runVisionAction(action) {
+  renderVisionRuntime(action === "start" ? "starting" : "stopping");
+  try {
+    const state = await api(`/api/vision/${action}`, { method: "POST" });
+    apiStatus = {
+      ...apiStatus,
+      localVisionInstalled: state.installed,
+      localVisionRunning: state.running,
+    };
+    renderVisionRuntime(
+      state.installed ? (state.running ? "running" : "idle") : "missing",
+    );
+    updateEngineStatus();
+    updateTranslationModels();
+    if (action === "start" && !state.running)
+      return toast("模型未成功启动，请查看服务端日志。", "error");
+    toast(action === "start" ? "本机视觉模型已启动。" : "本机视觉模型已停止。");
+  } catch (error) {
+    toast(error.message, "error");
+    await refreshVisionRuntime();
+  }
 }
 function jobTypeName(type) {
   return (
@@ -1904,6 +2213,10 @@ function jobCardMarkup(job) {
     job.type === "translate" && job.singlePage
       ? "单页翻译"
       : jobTypeName(job.type);
+  const batchLabel =
+    Number(job.batchTotal) > 1
+      ? ` · 第 ${Number(job.batchIndex) || 1} / ${Number(job.batchTotal)} 批`
+      : "";
   const date = new Date(job.createdAt || Date.now()).toLocaleString("zh-CN", {
     hour: "2-digit",
     minute: "2-digit",
@@ -1921,6 +2234,7 @@ function jobCardMarkup(job) {
     escapeHTML(job.title || jobTypeName(job.type)) +
     '</h3><p class="job-meta">' +
     escapeHTML(typeName) +
+    escapeHTML(batchLabel) +
     " · " +
     escapeHTML(date) +
     '</p></div><div class="job-card-actions"><span class="job-status">' +
@@ -2020,11 +2334,11 @@ async function removeJob(id) {
   }
   const index = activeJobs.findIndex((item) => item.id === id);
   if (index >= 0) activeJobs.splice(index, 1);
+  removeJobProgress(id);
   persistJobs();
   renderJobs();
   updateJobBadge();
   if (job.projectId === project.projectId) renderTranslationView();
-  if (!activeJobs.some(isRunning)) $("#task-toast").hidden = true;
   toast("已删除任务。");
 }
 /** 批量清理已完成、失败和已取消的任务记录。 */
@@ -2039,6 +2353,7 @@ async function clearFinishedJobs() {
   if (!confirmed) return;
   const finishedIds = new Set(finished.map((job) => job.id));
   activeJobs = activeJobs.filter((job) => !finishedIds.has(job.id));
+  finishedIds.forEach(removeJobProgress);
   persistJobs();
   renderJobs();
   updateJobBadge();
@@ -2050,35 +2365,57 @@ async function clearFinishedJobs() {
     ),
   );
 }
-function updateToastJob(job) {
-  $("#task-toast").hidden = false;
-  $("#task-toast-title").textContent = jobTypeName(job.type);
-  $("#task-toast-progress").style.width =
-    Math.max(0, Math.min(100, Number(job.progress) || 0)) + "%";
-  $("#task-toast-message").textContent = job.message || "正在准备…";
-  if (!isRunning(job)) {
-    $("#task-toast-title").textContent =
-      job.status === "completed"
-        ? "制作已完成"
-        : job.status === "failed"
-          ? "任务遇到问题"
-          : "任务已取消";
-    if (job.status === "completed")
-      $("#task-toast-progress").style.width = "100%";
-    setTimeout(() => {
-      if (!activeJobs.some(isRunning)) $("#task-toast").hidden = true;
-    }, 7000);
+function removeJobProgress(id) {
+  const progress = jobProgressCards.get(id);
+  if (!progress) return;
+  clearTimeout(progress.hideTimer);
+  progress.card.remove();
+  jobProgressCards.delete(id);
+}
+function updateJobProgress(job) {
+  let progress = jobProgressCards.get(job.id);
+  if (!progress) {
+    const card = $("#job-progress-template").content.firstElementChild.cloneNode(true);
+    card.dataset.jobId = job.id;
+    const button = card.querySelector("button");
+    button.innerHTML = icon("arrow-up-right");
+    button.addEventListener("click", () => switchView("jobs"));
+    $("#job-progress-list").append(card);
+    progress = { card, hideTimer: null };
+    jobProgressCards.set(job.id, progress);
+  }
+  const { card } = progress;
+  const running = isRunning(job);
+  const status = { completed: "已完成", failed: "失败", cancelled: "已取消" }[job.status] || "";
+  const title = jobTypeName(job.type) + status;
+  const label = job.title ? `${title} · ${job.title}` : title;
+  const percent = job.status === "completed"
+    ? 100
+    : Math.round(Math.max(0, Math.min(100, Number(job.progress) || 0)));
+  const track = card.querySelector(".task-progress");
+  card.querySelector(".task-toast-title").textContent = label;
+  card.querySelector(".task-toast-value").textContent = `${percent}%`;
+  card.querySelector(".task-toast-message").textContent = job.message || "正在准备…";
+  card.querySelector(".spinner").hidden = !running;
+  track.setAttribute("aria-label", label);
+  track.setAttribute("aria-valuenow", String(percent));
+  track.firstElementChild.style.width = `${percent}%`;
+  if (!running && progress.hideTimer == null) {
+    progress.hideTimer = setTimeout(() => removeJobProgress(job.id), 7000);
   }
 }
-function applyJobOutput(job) {
-  if (!Array.isArray(job.pages) || !job.pages.length) return;
-  if (job.projectId && job.projectId !== project.projectId) return;
+function applyJobOutput(job, pages, translating = false) {
+  if (!Array.isArray(pages) || !pages.length) return false;
+  if (job.projectId && job.projectId !== project.projectId) return false;
   const outputById = new Map(
-    job.pages.filter((page) => page.id).map((page) => [page.id, page]),
+    pages.filter((page) => page.id).map((page) => [page.id, page]),
   );
   const snapshotById = new Map(
     (job.inputSnapshot || []).map((page) => [page.id, page]),
   );
+  const pipelineTranslation = translating && job.type === "pipeline";
+  const clearAudio = pipelineTranslation || (job.settingsSnapshot &&
+    ["voice", "speed"].some((key) => job.settingsSnapshot[key] !== project[key]));
   let changed = false;
   project.pages = project.pages.map((page) => {
     const output = outputById.get(page.id);
@@ -2096,26 +2433,42 @@ function applyJobOutput(job) {
     )
       return page;
     changed = true;
+    if (translating && output.translationError) {
+      const failed = { ...page, translationError: output.translationError };
+      if (!page.translation && !translationBlocks(page).length && output.translation) {
+        // A layout failure can still leave usable whole-page text.
+        failed.original = output.original || page.original;
+        failed.translation = output.translation;
+        if (pipelineTranslation && snapshot) Object.assign(snapshot, failed);
+      }
+      return failed;
+    }
     const merged = {
       ...page,
       ...output,
-      audioUrl:
-        job.settingsSnapshot &&
-        ["voice", "speed"].some(
-          (key) => job.settingsSnapshot[key] !== project[key],
-        )
-          ? ""
-          : output.audioUrl,
+      audioUrl: clearAudio ? "" : output.audioUrl,
       url: output.url || page.url,
-      duration: output.duration || page.duration,
+      duration: pipelineTranslation ? page.duration : output.duration || page.duration,
     };
     if (!output.translationError) delete merged.translationError;
+    if (translating) merged.translationComplete = true;
+    // Final pipeline output compares against the translation already applied to the project.
+    if (pipelineTranslation && snapshot) Object.assign(snapshot, structuredClone(merged));
     return merged;
   });
-  if (changed) {
-    persistProject();
-    refreshProjectUI();
-  }
+  return changed;
+}
+function processedTranslationPages(job, pages) {
+  if (!Array.isArray(pages)) return 0;
+  if (Number.isInteger(job.processedPages)) return job.processedPages;
+  if (!["translate", "pipeline"].includes(job.type)) return 0;
+  if (job.status === "completed" || ["voice", "render"].includes(job.stage)) return pages.length;
+  if (job.stage !== "translate") return 0;
+  if (job.message?.startsWith("识别与翻译完成")) return pages.length;
+  // A running server from before this update reports the page in its status message.
+  const match = job.message?.match(/^正在(翻译|处理)第 (\d+) \/ (\d+) 页…$/);
+  if (!match || Number(match[3]) !== pages.length) return 0;
+  return Number(match[2]) - (match[1] === "翻译" ? 1 : 0);
 }
 async function pollJob(id) {
   if (jobPolls.has(id)) return;
@@ -2130,6 +2483,7 @@ async function pollJob(id) {
         result = await api("/api/jobs/" + encodeURIComponent(id));
         failures = 0;
       } catch (error) {
+        if (!activeJobs.includes(existing)) break;
         failures += 1;
         existing.message = "暂时无法查询进度，正在重试。";
         if (failures >= 5) {
@@ -2139,40 +2493,77 @@ async function pollJob(id) {
           persistJobs();
           renderJobs();
           updateJobBadge();
-          updateToastJob(existing);
+          if (existing.projectId === project.projectId) renderTranslationStatus();
+          updateJobProgress(existing);
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 3000));
         continue;
       }
-      const previousStatus = existing.status;
-      Object.assign(existing, result);
+      if (!activeJobs.includes(existing)) break;
+      const { pages, ...status } = result;
+      Object.assign(existing, status);
+      const canApply = !existing.projectId || existing.projectId === project.projectId;
+      const selectedPage = currentPage();
+      let pagesChanged = false;
+      const processedPages = processedTranslationPages(result, pages);
+      const appliedPages = existing.appliedPages || 0;
+      if (canApply && processedPages > appliedPages) {
+        pagesChanged = applyJobOutput(existing, pages.slice(appliedPages, processedPages), true);
+        existing.appliedPages = processedPages;
+      }
+      if (existing.status === "completed" && existing.type !== "translate") {
+        pagesChanged = applyJobOutput(existing, pages) || pagesChanged;
+      }
+      if (pagesChanged) {
+        // Save the page results before saving the job's applied-page count.
+        persistProject(true);
+        renderPageList(currentPage() !== selectedPage);
+      } else if (canApply) {
+        renderTranslationStatus();
+      }
       persistJobs();
       updateJobBadge();
       renderJobs();
-      renderTranslationView();
-      updateToastJob(existing);
+      updateJobProgress(existing);
       if (existing.status === "completed") {
-        applyJobOutput(existing);
-        if (previousStatus !== "completed") {
-          const shelf = existing.shelf;
+        const shelf = existing.shelf;
+        if (shelf) void refreshLibraryQuietly();
+        // 分批翻译：上一批完成后自动接续下一批，直到所有页翻译完。
+        const remaining = Array.isArray(existing.queue) ? existing.queue : [];
+        if (remaining.length) {
+          const [next, ...rest] = remaining;
+          existing.queue = rest;
+          existing.batchIndex = (Number(existing.batchIndex) || 1) + 1;
+          persistJobs();
           toast(
-            shelf?.count > 1
-              ? `已把 ${shelf.count} 个章节归入漫画柜，可随时回看。`
-              : shelf?.seriesTitle
-                ? `「${shelf.chapterLabel}」已归入《${shelf.seriesTitle}》，可在漫画柜回看。`
-                : existing.result?.url
-                  ? "视频已完成，可以从任务队列下载。"
-                  : jobTypeName(existing.type) + "已完成。",
+            `第 ${existing.batchIndex - 1} / ${existing.batchTotal || existing.batchIndex} 批翻译完成，正在继续下一批…`,
           );
+          await startJob("translate", next, {
+            queued: true,
+            queue: rest,
+            batchIndex: existing.batchIndex,
+            batchTotal: Number(existing.batchTotal) || existing.batchIndex,
+          });
+          break;
         }
-        if (existing.shelf) void refreshLibraryQuietly();
+        toast(
+          shelf?.count > 1
+            ? `已把 ${shelf.count} 个章节归入漫画柜，可随时回看。`
+            : shelf?.seriesTitle
+              ? `「${shelf.chapterLabel}」已归入《${shelf.seriesTitle}》，可在漫画柜回看。`
+              : existing.result?.url
+                ? "视频已完成，可以从任务队列下载。"
+                : jobTypeName(existing.type) + "已完成。",
+        );
         if (existing.result?.url) switchView("jobs");
         break;
       }
       if (["failed", "cancelled"].includes(existing.status)) {
         if (existing.status === "failed")
           showError(existing.error || existing.message || "任务未能完成。");
+        if (existing.queue?.length && existing.projectId === project.projectId)
+          showError(`本批未完成，剩余 ${existing.queue.length} 批没有执行，可重新开始翻译。`);
         break;
       }
       await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -2181,34 +2572,45 @@ async function pollJob(id) {
     jobPolls.delete(id);
   }
 }
-async function startJob(type, pages = null) {
-  if (requestBusy) return;
+async function startJob(type, pages = null, options = {}) {
+  if (requestBusy && !options.queued) return;
   if (!project.pages.length)
     return showError("先导入漫画图片，或从示例项目开始制作。");
   const selectedPages = pages || includedPages();
   if (!selectedPages.length)
     return showError("请在漫画分镜中选择至少一页用于视频。");
+  // 翻译页数超过服务端单任务上限时自动分批，由任务队列依次执行。
+  const pendingBatches =
+    type === "translate" && !options.queued ? splitTranslationBatches(selectedPages) : [];
+  const batchPages = pendingBatches.length > 1 ? pendingBatches[0] : selectedPages;
+  const queuedBatches = pendingBatches.length > 1 ? pendingBatches.slice(1) : [];
   const visionProvider = type === "translate" ? project.translationModel : "";
-  if ((type === "translate" || type === "pipeline") && !translationModelAvailable(visionProvider)) {
-    if (visionProvider === "local") return showError("本机视觉模型未安装，请选择可用的翻译模型。");
-    populateSettingsDialog();
-    openDialog($("#settings-dialog"));
-    return showError("请先连接视觉模型，以自动识别、翻译漫画。");
+  // 一键生成视频只补译还没有译文的页面；全部已有译文时不需要视觉模型。
+  const needsTranslation =
+    type === "translate" ||
+    (type === "pipeline" && selectedPages.some((page) => !pageHasTranslation(page)));
+  if (!options.queued) {
+    if (needsTranslation && !translationModelAvailable(visionProvider)) {
+      if (visionProvider === "local") return showError("本机视觉模型未安装，请选择可用的翻译模型。");
+      populateSettingsDialog();
+      openDialog($("#settings-dialog"));
+      return showError("请先连接视觉模型，以自动识别、翻译漫画。");
+    }
+    if (type === "voice" && !project.voice.startsWith("edge-") && !apiStatus.configured) {
+      populateSettingsDialog();
+      openDialog($("#settings-dialog"));
+      return showError("此音色需要服务商 API Key，也可选择预设在线音色。");
+    }
+    if (["render", "pipeline"].includes(type) && !apiStatus.ffmpeg)
+      return showError("视频合成引擎尚未就绪，请检查 FFmpeg 安装。");
+    if (
+      type === "voice" &&
+      selectedPages.some((page) => !page.narration && !page.translation)
+    )
+      return showError("请先生成或填写解说文案，再制作配音。");
   }
-  if (type === "voice" && !project.voice.startsWith("edge-") && !apiStatus.configured) {
-    populateSettingsDialog();
-    openDialog($("#settings-dialog"));
-    return showError("此音色需要服务商 API Key，也可选择预设在线音色。");
-  }
-  if (["render", "pipeline"].includes(type) && !apiStatus.ffmpeg)
-    return showError("视频合成引擎尚未就绪，请检查 FFmpeg 安装。");
-  if (
-    type === "voice" &&
-    selectedPages.some((page) => !page.narration && !page.translation)
-  )
-    return showError("请先生成或填写解说文案，再制作配音。");
   requestBusy = true;
-  const inputSnapshot = structuredClone(selectedPages);
+  const inputSnapshot = structuredClone(batchPages);
   const requestPages = type === "translate"
     ? inputSnapshot.map(({ id, url, imageUrl, name, narration, duration, series, chapter }) => ({
         id,
@@ -2245,15 +2647,20 @@ async function startJob(type, pages = null) {
       progress: 0,
       message: "任务已加入制作队列。",
       createdAt: new Date().toISOString(),
+      queue: options.queue ?? queuedBatches,
+      batchTotal: options.batchTotal ?? Math.max(1, pendingBatches.length),
+      batchIndex: options.batchIndex ?? 1,
     };
     activeJobs.unshift(item);
     persistJobs();
     updateJobBadge();
-    updateToastJob(item);
+    updateJobProgress(item);
     renderJobs();
     pollJob(item.id);
   } catch (error) {
-    showError(error);
+    if (options.queue?.length)
+      showError("继续翻译下一批时失败：" + (error.message || "请求未完成"));
+    else showError(error);
   } finally {
     requestBusy = false;
   }
@@ -2514,11 +2921,8 @@ $("#script-editor").addEventListener("input", () => {
   $("#script-characters").textContent =
     [...page[project.activeScript]].length + " 字";
   $("#frame-subtitle").textContent = page.narration || page.translation || "";
-  if (project.activeScript === "translation") {
-    const translatedText = page.translation.trim();
-    $("#translation-preview-text").textContent = translatedText || "当前页还没有译文。选择“翻译当前页”或手动填写中文译文。";
-    $("#translation-preview-text").classList.toggle("empty", !translatedText);
-  }
+  if (project.activeScript === "translation")
+    void renderPreviewTranslationOverlay(page);
   persistProject();
 });
 $("#frame-duration").addEventListener("change", (event) => {
@@ -2548,9 +2952,9 @@ $("#preview-mode").addEventListener("click", (event) => {
   updatePreview();
   fitPreview();
 });
-$("#edit-translation").addEventListener("click", () => {
-  $('#script-tabs [data-script="translation"]').click();
-  $("#script-editor").focus();
+$("#preview-image").addEventListener("load", () => {
+  fitPreview();
+  void renderPreviewTranslationOverlay(currentPage());
 });
 $("#voice-speed").addEventListener("input", (event) => {
   project.speed = Number(event.target.value);
@@ -2645,8 +3049,13 @@ $("#pixiv-results").addEventListener("click", async (event) => {
   const stopMonitoring = monitorRemoteImport(progressId);
   try {
     const result = await api("/api/pixiv/import", { method: "POST", body: JSON.stringify({ id: button.dataset.pixivImport, title: button.dataset.pixivTitle || "", cookie: $("#pixiv-cookie").value, progressId }) });
-    importPages(result.pages);
-    finishImportProgress(`已导入 ${result.pages.length} 张漫画页面。`);
+    finishImportProgress(
+      result.shelf
+        ? `已把《${button.dataset.pixivTitle || "Pixiv 作品"}》${result.pages.length} 页存进漫画柜。`
+        : `已导入《${button.dataset.pixivTitle || "Pixiv 作品"}》${result.pages.length} 页。`,
+    );
+    await openImportedShelf(result.shelf, result.pages);
+    if (result.shelf) toast("已存入漫画柜，勾选章节即可开始翻译。");
   } catch (error) {
     finishImportProgress(error.message, true);
     showError(error);
@@ -2714,6 +3123,17 @@ $("#library-grid").addEventListener("click", (event) => {
   const card = event.target.closest("[data-library-series]");
   if (card) openLibrarySeries(card.dataset.librarySeries);
 });
+$("#library-chapters").addEventListener("change", (event) => {
+  const box = event.target.closest(".shelf-check");
+  if (!box) return;
+  const key = libraryChapterKey(box.dataset.series, box.dataset.chapter);
+  if (box.checked) librarySelected.add(key);
+  else librarySelected.delete(key);
+  updateLibrarySelection();
+});
+$("#library-select-untranslated").addEventListener("click", () => selectUntranslatedLibraryChapters());
+$("#library-select-none").addEventListener("click", () => clearLibrarySelection());
+$("#library-translate-selected").addEventListener("click", () => void translateSelectedChapters());
 $("#library-chapters").addEventListener("click", (event) => {
   const read = event.target.closest("[data-read-chapter]");
   if (read) return void openReader(read.dataset.series, read.dataset.readChapter);
@@ -2783,6 +3203,8 @@ $("#toggle-key").addEventListener("click", () => {
   const input = $("#api-key");
   input.type = input.type === "password" ? "text" : "password";
 });
+$("#vision-start").addEventListener("click", () => runVisionAction("start"));
+$("#vision-stop").addEventListener("click", () => runVisionAction("stop"));
 $("#settings-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const button = $("#save-settings");
@@ -2967,10 +3389,6 @@ $("#confirm-new").addEventListener("click", () => {
   switchView("workspace");
   toast("新项目已创建，可以导入漫画图片。");
 });
-$("#show-active-job").addEventListener("click", () => {
-  switchView("jobs");
-  $("#task-toast").hidden = true;
-});
 $("#jobs-clear-finished").addEventListener("click", () => void clearFinishedJobs());
 $("#jobs-list").addEventListener("click", async (event) => {
   const action = event.target.closest("[data-action]")?.dataset.action;
@@ -3039,21 +3457,27 @@ function fitPreview() {
   const frame = $("#video-frame");
   if (stage.clientWidth === 0) return;
   const computed = getComputedStyle(stage);
-  let availableWidth =
+  const availableWidth =
     stage.clientWidth -
     parseFloat(computed.paddingLeft) -
     parseFloat(computed.paddingRight);
-  if (!$("#translation-preview").hidden) {
-    availableWidth -= $("#translation-preview").offsetWidth + parseFloat(computed.columnGap || 0);
-  }
   const availableHeight =
     stage.clientHeight -
     parseFloat(computed.paddingTop) -
     parseFloat(computed.paddingBottom);
   const [w, h] = (project.ratio || "9:16").split(":").map(Number);
-  const width = Math.max(0, Math.min(availableWidth, (availableHeight * w) / h));
+  // 「中文译文」像漫画柜阅读器一样贴合页面显示，不留黑边。
+  const image = $("#preview-image");
+  const pageRatio =
+    $('#preview-mode .active')?.dataset.mode === "translation" && image.naturalWidth && image.naturalHeight
+      ? image.naturalWidth / image.naturalHeight
+      : 0;
+  const ratio = pageRatio || w / h;
+  const width = Math.max(0, Math.min(availableWidth, availableHeight * ratio));
   frame.style.width = width + "px";
-  frame.style.height = (width * h) / w + "px";
+  frame.style.height = width / ratio + "px";
+  // 画面尺寸变了，译文覆盖层要按新尺寸重新排版。
+  void renderPreviewTranslationOverlay(currentPage());
 }
 new ResizeObserver(fitPreview).observe($("#stage"));
 refreshProjectUI();
@@ -3061,7 +3485,10 @@ fitPreview();
 persistProject();
 checkStatus();
 void loadLibrary();
-activeJobs.filter(isRunning).forEach((job) => pollJob(job.id));
+activeJobs.filter(isRunning).forEach((job) => {
+  updateJobProgress(job);
+  pollJob(job.id);
+});
 updateJobBadge();
 setInterval(() => {
   if (!$("#view-search").hidden && dailyLoadedDate && dailyLoadedDate !== shanghaiDate()) loadDailyManga();

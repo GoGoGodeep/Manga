@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureLocalVision, localVisionInstalled, localVisionModel, localVisionUrl } from "./local-vision.js";
+import { ensureLocalVision, localVisionInstalled, localVisionModel, localVisionRunning, localVisionUrl, stopLocalVision } from "./local-vision.js";
 import { fetchWithSystemProxy } from "./network.js";
 
 const require = createRequire(import.meta.url);
@@ -19,7 +19,10 @@ try {
 } catch (error) {
   if (error.code !== "ENOENT") console.error("读取 .env 失败：", error.message);
 }
-const DATA_DIR = path.join(ROOT, "data");
+// 测试或迁移时可用 MANSU_DATA_DIR 指向独立数据目录，默认仍为仓库内 data。
+const DATA_DIR = process.env.MANSU_DATA_DIR
+  ? path.resolve(process.env.MANSU_DATA_DIR)
+  : path.join(ROOT, "data");
 const MEDIA_DIR = path.join(DATA_DIR, "media");
 const JOB_DIR = path.join(DATA_DIR, "jobs");
 const TEMP_DIR = path.join(DATA_DIR, "temp");
@@ -149,7 +152,8 @@ async function isFfmpegAvailable() {
   }
 }
 
-app.use(express.json({ limit: "3mb" }));
+// 漫画柜归档不设页数上限，大项目（含逐页译文）的归档请求可能远超 3 MB。
+app.use(express.json({ limit: "32mb" }));
 app.get("/api/import/progress/:id", (req, res) => {
   const progress = importProgress.get(req.params.id);
   if (!progress || progress.expiresAt < Date.now()) {
@@ -159,8 +163,8 @@ app.get("/api/import/progress/:id", (req, res) => {
   const { expiresAt, ...visibleProgress } = progress;
   res.json(visibleProgress);
 });
-registerPixivRoutes(app, MEDIA_DIR, setImportProgress);
 const libraryStore = createLibraryStore({ dataDirectory: DATA_DIR });
+registerPixivRoutes(app, MEDIA_DIR, setImportProgress, libraryStore);
 registerLibraryRoutes(app, libraryStore);
 app.use("/assets", express.static(path.join(PUBLIC_DIR, "assets")));
 app.use(express.static(PUBLIC_DIR));
@@ -169,13 +173,48 @@ app.get("/api/status", async (_req, res) => {
   const settings = await readSettings();
   const ffmpeg = await isFfmpegAvailable();
   const installedLocalVision = localVisionInstalled();
+  const runningLocalVision = installedLocalVision ? await localVisionRunning() : false;
   res.json({
     configured: Boolean(settings.apiKey),
     visionConfigured: settings.visionProvider === "local" ? installedLocalVision : Boolean(settings.apiKey),
     localVisionInstalled: installedLocalVision,
+    localVisionRunning: runningLocalVision,
     ffmpeg,
     platform: process.platform,
+    // 能力标记：导入章节会先写入漫画柜。前端据此识别旧版服务。
+    shelfImport: true,
+    // 能力标记：本机模型支持在页面内启动/停止。前端据此识别旧版服务。
+    localVisionControl: true,
   });
+});
+
+app.get("/api/vision", async (_req, res) => {
+  const installed = localVisionInstalled();
+  res.json({
+    installed,
+    running: installed ? await localVisionRunning() : false,
+  });
+});
+
+app.post("/api/vision/start", async (_req, res) => {
+  if (!localVisionInstalled()) {
+    return res.status(400).json({ error: "本机视觉模型文件不完整，请检查 .runtime/vision。", installed: false, running: false });
+  }
+  try {
+    await ensureLocalVision();
+    return res.json({ installed: true, running: true });
+  } catch (error) {
+    return res.status(500).json({ error: error.message || "本机视觉模型启动失败。", installed: true, running: await localVisionRunning() });
+  }
+});
+
+app.post("/api/vision/stop", async (_req, res) => {
+  try {
+    const result = await stopLocalVision();
+    return res.json({ installed: localVisionInstalled(), running: result.running });
+  } catch (error) {
+    return res.status(500).json({ error: error.message || "停止本机视觉模型失败。" });
+  }
 });
 
 app.get("/api/settings", async (_req, res) => {
@@ -505,19 +544,33 @@ app.get("/api/manga/:id/chapters", async (req, res, next) => {
   try {
     const language = String(req.query.language || "ja").toLowerCase();
     const languages = mangaDexLanguages(language);
-    const data = await mangaDex(
-      `/manga/${encodeURIComponent(req.params.id)}/feed`,
-      {
-        limit: 100,
-        offset: 0,
-        "translatedLanguage[]": languages,
-        "order[chapter]": "asc",
-        "order[volume]": "asc",
-        "includes[]": ["scanlation_group"],
-        "contentRating[]": ["safe", "suggestive"],
-      },
-    );
-    const chapters = data.data.map((item) => ({
+    // 章节列表按页取全：不因第一页 100 条而截断后续章节。
+    const feed = [];
+    const seen = new Set();
+    const limit = 100;
+    for (let offset = 0; offset < 5000; offset += limit) {
+      const page = await mangaDex(
+        `/manga/${encodeURIComponent(req.params.id)}/feed`,
+        {
+          limit,
+          offset,
+          "translatedLanguage[]": languages,
+          "order[chapter]": "asc",
+          "order[volume]": "asc",
+          "includes[]": ["scanlation_group"],
+          "contentRating[]": ["safe", "suggestive"],
+        },
+      );
+      for (const item of page.data) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        feed.push(item);
+      }
+      const total = Number(page.total);
+      if (page.data.length < limit) break;
+      if (Number.isFinite(total) && offset + limit >= total) break;
+    }
+    const chapters = feed.map((item) => ({
       id: item.id,
       title: item.attributes.title || "",
       chapter: item.attributes.chapter || "",
@@ -613,8 +666,6 @@ async function fetchChapterInfo(chapterId) {
   });
   const filenames = chapter.chapter.data || [];
   if (!filenames.length) throw importError(404, "这个章节没有可用的原图。");
-  if (filenames.length > 80)
-    throw importError(400, "单章节超过 80 页，请分批导入。");
   return {
     baseUrl: chapter.baseUrl,
     hash: chapter.chapter.hash,
@@ -696,6 +747,16 @@ async function downloadChapterPages(info, createdFiles, { label = "", series = "
   return pages;
 }
 
+/** 导入的章节先存进漫画柜（允许未翻译）；已有译文的同一章保持原样，避免覆盖。 */
+function shelfImportedPages(pages, source = "import") {
+  return libraryStore.archivePages({
+    pages,
+    source,
+    requireTranslation: false,
+    skipTranslated: true,
+  });
+}
+
 app.post("/api/import/chapter", async (req, res, next) => {
   const createdFiles = [];
   const progressId = String(req.body?.progressId || "");
@@ -714,8 +775,9 @@ app.post("/api/import/chapter", async (req, res, next) => {
           done: false,
         }),
     });
-    setImportProgress(progressId, { progress: 100, current: pages.length, total: info.filenames.length, message: "漫画页面已准备完成。", done: true });
-    res.json({ pages });
+    const shelf = await shelfImportedPages(pages);
+    setImportProgress(progressId, { progress: 100, current: pages.length, total: info.filenames.length, message: "章节已存入漫画柜。", done: true });
+    res.json({ pages, shelf, chapters: 1 });
   } catch (error) {
     setImportProgress(progressId, { progress: importProgress.get(progressId)?.progress || 0, message: error.message || "漫画导入失败。", done: true });
     await Promise.all(
@@ -740,8 +802,6 @@ app.post("/api/import/chapters", async (req, res, next) => {
         throw importError(400, "章节编号无效。");
       if (seen.has(id)) continue;
       seen.add(id);
-      if (items.length >= 10)
-        throw importError(400, "一次最多导入 10 个章节。");
       const label =
         String(item?.title || "").trim().slice(0, 40) || `第 ${items.length + 1} 章`;
       items.push({
@@ -769,8 +829,6 @@ app.post("/api/import/chapters", async (req, res, next) => {
       });
     }
     const totalPages = infos.reduce((sum, info) => sum + info.filenames.length, 0);
-    if (totalPages > 300)
-      throw importError(400, `所选章节共 ${totalPages} 页，超过单次 300 页上限，请减少章节数量。`);
     const pages = [];
     for (const [chapterIndex, info] of infos.entries()) {
       const chapterPages = await downloadChapterPages(info, createdFiles, {
@@ -779,7 +837,7 @@ app.post("/api/import/chapters", async (req, res, next) => {
         onPage: (done, total) => {
           const overall = pages.length + done;
           setImportProgress(progressId, {
-            progress: Math.round(5 + (overall / totalPages) * 94),
+            progress: Math.round(5 + (overall / totalPages) * 89),
             current: overall,
             total: totalPages,
             message: `正在下载第 ${chapterIndex + 1} / ${infos.length} 个章节 ${done} / ${total} 页（总计 ${overall} / ${totalPages} 页）…`,
@@ -790,13 +848,21 @@ app.post("/api/import/chapters", async (req, res, next) => {
       pages.push(...chapterPages);
     }
     setImportProgress(progressId, {
+      progress: 95,
+      current: pages.length,
+      total: totalPages,
+      message: "正在存入漫画柜…",
+      done: false,
+    });
+    const shelf = await shelfImportedPages(pages);
+    setImportProgress(progressId, {
       progress: 100,
       current: pages.length,
       total: totalPages,
-      message: `已导入 ${infos.length} 个章节，共 ${pages.length} 页。`,
+      message: `已存入漫画柜 ${infos.length} 个章节，共 ${pages.length} 页。`,
       done: true,
     });
-    res.json({ pages, chapters: infos.length });
+    res.json({ pages, chapters: infos.length, shelf });
   } catch (error) {
     setImportProgress(progressId, { progress: importProgress.get(progressId)?.progress || 0, message: error.message || "漫画导入失败。", done: true });
     await Promise.all(
@@ -1064,55 +1130,85 @@ async function translateOnePage(job, apiSettings, page, previousNarration, pageL
   throw lastError || new Error("本页翻译失败。");
 }
 
+/**
+ * 页面是否已有译文，口径与漫画柜的「已译」一致。
+ * 上一次翻译失败的页面不算已翻译，补译时仍会重试。
+ */
+function pageAlreadyTranslated(page) {
+  if (page?.translationError) return false;
+  if (titleText(page, "translation")) return true;
+  return Array.isArray(page?.textBlocks)
+    && page.textBlocks.some((block) => String(block?.translation || "").trim());
+}
+
 async function translatePages(job, apiSettings) {
-  updateJob(job, { stage: "translate", message: "正在识别画面文字并翻译…" });
   const failedPages = [];
+  // 一键生成视频只补译还没有译文的页面：漫画柜里已经翻译过的页面原样保留，不重新识别。
+  const skipTranslated = job.type === "pipeline";
+  const skippedPages = skipTranslated ? job.pages.filter(pageAlreadyTranslated).length : 0;
+  updateJob(job, {
+    stage: "translate",
+    processedPages: 0,
+    failedPages,
+    message: skippedPages === job.pages.length
+      ? "所有页面都已有译文，跳过翻译。"
+      : "正在识别画面文字并翻译…",
+  });
   for (let index = 0; index < job.pages.length; index += 1) {
     if (job.cancelled) throw new Error("任务已取消。");
     const page = job.pages[index];
-    const previousNarration = job.pages
-      .slice(Math.max(0, index - 3), index)
-      .map((previousPage) => titleText(previousPage, "narration"))
-      .filter(Boolean)
-      .join("\n");
-    updateJob(job, {
-      message: `正在翻译第 ${index + 1} / ${job.pages.length} 页…`,
-      progress: Math.round((index / job.pages.length) * 100),
-    });
-    try {
-      await translateOnePage(
-        job,
-        apiSettings,
-        page,
-        previousNarration,
-        `本页是本篇第 ${index + 1} / ${job.pages.length} 页，页面名「${page.name || index + 1}」。`,
-      );
-    } catch (error) {
-      if (job.cancelled) throw new Error("任务已取消。");
-      // 单页失败不终止整篇翻译，记录后继续处理剩余页面。
-      page.translationError = error.message || "本页翻译失败。";
-      page.textBlocks = Array.isArray(page.textBlocks) ? page.textBlocks : [];
-      failedPages.push({
-        id: page.id,
-        name: page.name || `第 ${index + 1} 页`,
-        error: page.translationError,
+    const pageLabel = `第 ${index + 1} / ${job.pages.length} 页`;
+    if (skipTranslated && pageAlreadyTranslated(page)) {
+      updateJob(job, { message: `${pageLabel}已有译文，跳过翻译。` });
+    } else {
+      const previousNarration = job.pages
+        .slice(Math.max(0, index - 3), index)
+        .map((previousPage) => titleText(previousPage, "narration"))
+        .filter(Boolean)
+        .join("\n");
+      updateJob(job, {
+        message: `正在翻译${pageLabel}…`,
+        progress: Math.round((index / job.pages.length) * 100),
       });
+      try {
+        await translateOnePage(
+          job,
+          apiSettings,
+          page,
+          previousNarration,
+          `本页是本篇第 ${index + 1} / ${job.pages.length} 页，页面名「${page.name || index + 1}」。`,
+        );
+        if (job.cancelled) throw new Error("任务已取消。");
+      } catch (error) {
+        if (job.cancelled) throw new Error("任务已取消。");
+        // 单页失败不终止整篇翻译，记录后继续处理剩余页面。
+        page.translationError = error.message || "本页翻译失败。";
+        page.textBlocks = Array.isArray(page.textBlocks) ? page.textBlocks : [];
+        failedPages.push({
+          id: page.id,
+          name: page.name || `第 ${index + 1} 页`,
+          error: page.translationError,
+        });
+      }
     }
     updateJob(job, {
+      processedPages: index + 1,
       progress: Math.round(((index + 1) / job.pages.length) * 100),
-      message: `正在处理第 ${index + 1} / ${job.pages.length} 页…`,
+      message: `正在处理${pageLabel}…`,
     });
   }
   const donePages = job.pages.length - failedPages.length;
   if (failedPages.length && !donePages)
     throw new Error(`全部 ${job.pages.length} 页翻译失败：${failedPages[0].error}`);
+  const skippedNote = skippedPages ? `另有 ${skippedPages} 页已有译文，未重新翻译。` : "";
   updateJob(job, {
     pages: job.pages,
     failedPages,
+    skippedPages,
     progress: 100,
     message: failedPages.length
-      ? `识别与翻译完成 ${donePages} / ${job.pages.length} 页，${failedPages.length} 页失败，可重试这些页面。`
-      : "识别与翻译完成。",
+      ? `识别与翻译完成 ${donePages} / ${job.pages.length} 页，${failedPages.length} 页失败，可重试这些页面。${skippedNote}`
+      : `识别与翻译完成。${skippedNote}`,
   });
 }
 
@@ -1252,8 +1348,24 @@ async function voicePages(job, apiSettings) {
 }
 
 async function audioDuration(filename, fallback = 5) {
+  // 解码一遍拿真实时长：mp3 只有比特率估算，按估算值截断会切掉配音结尾。
   try {
-    await runProcess(getFfmpegPath(), ["-i", filename]);
+    const { stderr } = await runProcess(getFfmpegPath(), [
+      "-hide_banner",
+      "-i",
+      filename,
+      "-vn",
+      "-f",
+      "null",
+      "-",
+    ]);
+    const times = [...stderr.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)];
+    const last = times.at(-1);
+    if (last)
+      return Math.max(
+        2,
+        Number(last[1]) * 3600 + Number(last[2]) * 60 + Number(last[3]) + 0.2,
+      );
   } catch (error) {
     const match = error.message.match(
       /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/,
@@ -1403,6 +1515,8 @@ async function renderVideo(job, apiSettings) {
           "anullsrc=channel_layout=stereo:sample_rate=44100",
         );
       args.push("-vf", videoFilter, "-map", "0:v:0");
+      // 每段音频统一成 44.1 kHz 立体声：配音 mp3 可能是 24 kHz 单声道，
+      // 与无声页的 anullsrc 混在一起直接 concat -c copy 会让音轨参数错乱（导出后无声/爆音）。
       if (audioPath) args.push("-map", "1:a:0", "-af", "apad");
       else args.push("-map", "1:a:0");
       args.push(
@@ -1420,6 +1534,10 @@ async function renderVideo(job, apiSettings) {
         "aac",
         "-b:a",
         "128k",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
         "-movflags",
         "+faststart",
         segmentPath,
@@ -1457,8 +1575,21 @@ async function renderVideo(job, apiSettings) {
         "0",
         "-i",
         concatFile,
-        "-c",
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0",
+        "-c:v",
         "copy",
+        // 音频重新编码一遍：即使某段参数异常，也能得到一条时间戳连续、可以正常播放的音轨。
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
         "-movflags",
         "+faststart",
         outputPath,
@@ -1520,6 +1651,8 @@ function sanitizePage(page) {
     narration: String(page.narration || "").slice(0, 12000),
     duration: Math.max(2, Math.min(600, Number(page.duration) || 5)),
     audioUrl: String(page.audioUrl || ""),
+    // 保留失败标记：一键生成视频据此判断这一页需要重译，而不是当成已翻译跳过。
+    translationError: page.translationError ? String(page.translationError).slice(0, 500) : undefined,
     series: String(page.series || "").slice(0, 120),
     chapter: String(page.chapter || "").slice(0, 120),
   };
@@ -1676,6 +1809,9 @@ function publicJob(job) {
     progress: job.progress,
     message: job.message,
     pages: job.pages,
+    processedPages: job.processedPages,
+    failedPages: job.failedPages,
+    skippedPages: job.skippedPages || 0,
     result: job.result || null,
     shelf: job.shelf || null,
     createdAt: job.createdAt,

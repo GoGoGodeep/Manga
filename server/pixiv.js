@@ -115,7 +115,7 @@ async function downloadPixivImage(candidate, filename, index, files, mediaDirect
   throw new Error(`第 ${index + 1} 页下载失败（${reason}）。`);
 }
 
-export function registerPixivRoutes(app, mediaDirectory, setImportProgress = () => {}) {
+export function registerPixivRoutes(app, mediaDirectory, setImportProgress = () => {}, libraryStore = null) {
   app.post("/api/pixiv/series", async (req, res, next) => {
     try {
       const { seriesId } = parseSeriesUrl(req.body?.url);
@@ -148,7 +148,7 @@ export function registerPixivRoutes(app, mediaDirectory, setImportProgress = () 
       const workTitle = String(req.body?.title || "").trim().slice(0, 120);
       setImportProgress(progressId, { progress: 0, message: "正在读取 Pixiv 页面…", done: false });
       const pages = await fetchPixivJson(`/ajax/illust/${id}/pages`, cookie, abortController.signal);
-      if (!Array.isArray(pages) || !pages.length || pages.length > 80) throw new Error("作品无可用页面或超过 80 页。");
+      if (!Array.isArray(pages) || !pages.length) throw new Error("作品没有可用页面。");
       setImportProgress(progressId, { progress: 0, current: 0, total: pages.length, message: `准备下载 ${pages.length} 页…`, done: false });
       const imported = [];
       for (let index = 0; index < pages.length; index += 1) {
@@ -193,7 +193,16 @@ export function registerPixivRoutes(app, mediaDirectory, setImportProgress = () 
         });
       }
       setImportProgress(progressId, { progress: 100, current: imported.length, total: pages.length, message: "漫画页面已准备完成。", done: true });
-      res.json({ pages: imported });
+      // 与章节导入一致：先存入漫画柜，用户再在柜里挑选要翻译的章节。
+      const shelf = libraryStore
+        ? await libraryStore.archivePages({
+            pages: imported,
+            source: "pixiv",
+            requireTranslation: false,
+            skipTranslated: true,
+          })
+        : null;
+      res.json({ pages: imported, shelf, chapters: 1 });
     } catch (error) {
       setImportProgress(progressId, { progress: 0, message: error.message || "Pixiv 导入失败。", done: true });
       await Promise.all(files.map((filename) => rm(path.join(mediaDirectory, filename), { force: true })));
